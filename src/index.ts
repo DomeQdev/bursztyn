@@ -83,6 +83,8 @@ export {
 
 export { compileSchema, type CompiledSchema, type FieldLayout } from "./layout.ts";
 
+export { openRangedSnapshot, RangedSnapshot, type RangedOptions, type RangeRead } from "./ranged.ts";
+
 export {
     openSnapshotFile,
     readSnapshotFile,
@@ -108,6 +110,8 @@ export { StringInterner, StringReader, stringTable } from "./strings.ts";
 
 export {
     bucketArray,
+    chunkedArray,
+    codedArray,
     hashLookup,
     keyedIndex,
     multiBucketArray,
@@ -121,6 +125,9 @@ export {
     trigramIndex,
     BucketArrayBuilder,
     BucketArrayReader,
+    ChunkedArrayBuilder,
+    ChunkedArrayField,
+    ChunkedArrayReader,
     HashLookupBuilder,
     HashLookupReader,
     KeyedIndexBuilder,
@@ -136,6 +143,8 @@ export {
     StringRefArrayBuilder,
     TrigramIndexBuilder,
     TrigramIndexReader,
+    type CodedOptions,
+    type IntegerArrayConstructor,
     type MultiBucketArrayReader,
     type PairKeyLayout,
 } from "./fields/index.ts";

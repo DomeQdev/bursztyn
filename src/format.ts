@@ -219,16 +219,27 @@ export const sectionBytes = (header: SnapshotHeader, sectionId: number): Uint8Ar
 export const createReadersFromLayout = (
     layout: FieldLayout[],
     header: SnapshotHeader,
+): Record<string, unknown> => materialiseReaders(layout, (sectionId) => sectionBytes(header, sectionId));
+
+/**
+ * Readers for `only` (every field when absent) over sections handed out by
+ * `section`, which a ranged read fills from the bytes it fetched rather than
+ * from one buffer holding the whole snapshot.
+ */
+export const materialiseReaders = (
+    layout: FieldLayout[],
+    section: (sectionId: number) => Uint8Array,
+    only?: ReadonlySet<string>,
 ): Record<string, unknown> => {
     const readers: Record<string, unknown> = {};
     let strings: StringReader | undefined;
 
     for (const entry of layout) {
         if (entry.signature === STRING_TABLE_SIGNATURE) {
-            const offsets = sectionBytes(header, entry.startSectionId);
+            const offsets = section(entry.startSectionId);
             strings = new StringReader(
                 new Uint32Array(offsets.buffer, offsets.byteOffset, offsets.byteLength / 4),
-                sectionBytes(header, entry.startSectionId + 1),
+                section(entry.startSectionId + 1),
             );
             readers[entry.name] = strings;
             break;
@@ -245,10 +256,11 @@ export const createReadersFromLayout = (
 
     for (const entry of layout) {
         if (readers[entry.name] !== undefined) continue;
+        if (only && !only.has(entry.name)) continue;
 
         const sections: Uint8Array[] = [];
         for (let i = 0; i < entry.sectionCount; i++) {
-            sections.push(sectionBytes(header, entry.startSectionId + i));
+            sections.push(section(entry.startSectionId + i));
         }
 
         const ctx: ReaderContext = {

@@ -23,4 +23,13 @@ export {
     type MultiBucketArrayReader,
 } from "./bucketArray.ts";
 export { keyedIndex, KeyedIndexBuilder, KeyedIndexReader } from "./keyedIndex.ts";
+export {
+    chunkedArray,
+    codedArray,
+    ChunkedArrayBuilder,
+    ChunkedArrayField,
+    ChunkedArrayReader,
+    type CodedOptions,
+    type IntegerArrayConstructor,
+} from "./coded.ts";
 export { pairIndex, pairIndexLegacy, PairIndexBuilder, PairIndexReader, type PairKeyLayout } from "./pairIndex.ts";

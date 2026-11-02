@@ -2,6 +2,8 @@ import { numColumn, stringRef, type ColumnSpec, type Columns } from "./columns.t
 import { UnknownSignatureError } from "./errors.ts";
 import {
     bucketArray,
+    chunkedArray,
+    codedArray,
     hashLookup,
     keyedIndex,
     multiBucketArray,
@@ -15,6 +17,7 @@ import {
     trigramIndex,
 } from "./fields/index.ts";
 import { stringTable } from "./strings.ts";
+import type { IntegerArrayConstructor } from "./fields/coded.ts";
 import type { Field, TypedArrayConstructor } from "./types.ts";
 
 const TYPED_ARRAYS: Record<string, TypedArrayConstructor> = {
@@ -60,6 +63,13 @@ const columnsFromTags = (spec: string, signature: string): Columns => {
     return columns;
 };
 
+// "Int32Array" or "Int32Array:delta", the tail of a coded or chunked signature.
+const codedFromTag = (rest: string, signature: string) => {
+    const [name, flag, extra] = rest.split(":");
+    if ((flag !== undefined && flag !== "delta") || extra !== undefined) throw new UnknownSignatureError(signature);
+    return { ctor: typedArrayByName(name, signature) as IntegerArrayConstructor, options: { delta: flag === "delta" } };
+};
+
 export const fieldFromSignature = (signature: string): Field<any, any> => {
     const sep = signature.indexOf(":");
     const kind = sep === -1 ? signature : signature.slice(0, sep);
@@ -80,6 +90,14 @@ export const fieldFromSignature = (signature: string): Field<any, any> => {
             return rawBytes();
         case "num":
             return numArray(typedArrayByName(rest, signature));
+        case "coded": {
+            const { ctor, options } = codedFromTag(rest, signature);
+            return codedArray(ctor, options);
+        }
+        case "chunked": {
+            const { ctor, options } = codedFromTag(rest, signature);
+            return chunkedArray(ctor, options);
+        }
         case "hashLookup":
             return hashLookup(rest.length > 0 ? { verifyVia: rest } : undefined);
         case "bucketArray":

@@ -2,6 +2,8 @@ import { describe, expect, it } from "bun:test";
 import {
     bucketArray,
     CarryConflictError,
+    chunkedArray,
+    codedArray,
     defineSchema,
     hashLookup,
     migration,
@@ -310,5 +312,40 @@ describe("migration guard rails", () => {
         await expect(unknown.migrate(buildV1())).rejects.toThrow(
             /defines "ghost", but the current schema has no such field/,
         );
+    });
+
+    it("carries coded and chunked fields byte for byte", async () => {
+        const fields = {
+            strings: stringTable(),
+            lat: codedArray(Int32Array, { delta: true }),
+            lon: chunkedArray(Int32Array, { delta: true }),
+        };
+        const before = defineSchema({ version: 1, fields });
+        const builder = before.builder();
+        builder.builders.lat.pushMany([52_231_000, 52_228_000]);
+        builder.builders.lon.addChunk([21_000_000, 21_000_100]);
+        builder.builders.lon.addChunk([]);
+
+        const after = defineSchema({
+            version: 2,
+            fields: { ...fields, stopCount: numArray(Uint32Array) },
+            migrations: [
+                migration({
+                    from: 1,
+                    to: 2,
+                    defines: ["stopCount"],
+                    up({ previous, builders }) {
+                        builders.stopCount.push(previous.get<Int32Array>("lat").length);
+                    },
+                }),
+            ],
+        });
+
+        const { bytes, report } = await after.migrate(builder.build());
+        expect(report.steps[0].carried).toEqual(expect.arrayContaining(["lat", "lon"]));
+        const readers = after.read(bytes);
+        expect(Array.from(readers.lat)).toEqual([52_231_000, 52_228_000]);
+        expect(Array.from(readers.lon.chunk(0))).toEqual([21_000_000, 21_000_100]);
+        expect(readers.stopCount[0]).toBe(2);
     });
 });

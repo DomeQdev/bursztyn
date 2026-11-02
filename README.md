@@ -101,6 +101,8 @@ the offending value is thrown at the `push` that overflows, not later at `build(
 | `pairIndex({…})` | `PairIndexReader` | `(u32, u32) → row`. |
 | `sortedU32Index()` | `SortedU32IndexReader` | `u32 → u32`, binary search. |
 | `trigramIndex()` | `TrigramIndexReader` | Fuzzy name search, scored by trigram overlap. |
+| `codedArray(Ctor, { delta? })` | that typed array, decoded | An integer column, entropy-coded. |
+| `chunkedArray(Ctor, { delta? })` | `ChunkedArrayReader` | Same, in chunks that decode on their own. |
 
 Column specs for the bucket/index families: `u8() u16() u32() i8() i16() i32() f32() f64()`,
 `i32Pair()` (stride 2, e.g. a coordinate), `stringRef()`, or `numColumn(Ctor, stride)` for anything else.
@@ -115,6 +117,32 @@ stopEntrances: multiBucketArray({
 `hashLookup({ verifyVia: "stopId" })` stores only 64-bit hashes — no keys. `verifyVia` names a
 `stringRefArray` field to re-check the hit against, so a collision returns `undefined` rather than
 the wrong row. Omit it if your keys are known-unique and you would rather not pay the check.
+
+### Coded columns
+
+`codedArray` and `chunkedArray` trade the zero-copy read for size: values are zigzagged (as
+differences from the previous one with `delta: true`, which suits sorted or slowly changing
+columns), split into a symbol and raw extra bits, and the symbols go through a static rANS coder
+with one frequency table per section. A column of coordinates or timestamps lands at a byte or two
+per value instead of four, within a fraction of a percent of what an order-0 coder can do. Reading
+one decodes it into a fresh typed array, so they suit snapshots that are archived or fetched over a
+network, not the hot columns of one that is mapped into memory. Only integer arrays are coded.
+
+```ts
+lat: codedArray(Int32Array, { delta: true }),
+lon: chunkedArray(Int32Array, { delta: true }),
+
+builders.lon.push(21_000_000);           // into the open chunk
+builders.lon.endChunk();                 // close it — an empty chunk too, numbers are positions
+builders.lon.addChunk([21_000_140]);     // or a whole chunk at once
+
+readers.lon.chunkCount;                  // 2
+readers.lon.chunk(1);                    // Int32Array [21000140]
+```
+
+A chunk decodes without the ones before it, and the chunks of a field sit back to back, so a run
+of chunks — fifteen-minute blocks of a day, say — is one contiguous byte range. See
+[Reading over a network](#reading-over-a-network).
 
 ### Reading without allocating
 
@@ -138,6 +166,31 @@ kinds in one schema and falls off a cliff at the fifth (about 10 ns to 65 ns per
 JavaScriptCore degrades gently. If a schema mixes many numeric widths and the build is slow on
 Node, that is why — widening a rarely used `Int8Array` column to one of the kinds already in use
 costs bytes and buys the fast path back.
+
+## Reading over a network
+
+A snapshot can be read without holding it. Give `openRanged` a function that returns a byte range —
+an HTTP `Range` request, a file handle, object storage — and every call fetches only what it needs:
+
+```ts
+const snapshot = await schema.openRanged((offset, length) =>
+    fetch(url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` } })
+        .then((response) => response.arrayBuffer())
+        .then((buffer) => new Uint8Array(buffer)),
+);
+
+const { vehicleId } = await snapshot.fields("vehicleId");   // its sections and the string table
+const lon = await snapshot.chunks("lon", 60, 72);            // chunks 60..71, one read
+lon.chunk(64);
+```
+
+The first read takes the header, section table and manifest (64 KiB unless `{ prefix }` says
+otherwise, and a second read when that falls short); `fields()` fetches adjacent sections in one
+read; `chunks()` reads a chunked field's offsets, then just the bytes of the chunks asked for. A
+field that resolves another one — a `hashLookup` verifying through its `verifyVia` — needs that one
+in the same `fields()` call. The snapshot must be at the schema's exact version: there is nothing
+to migrate in bytes that were never fetched. `openRangedSnapshot(read)` does the same without a
+schema, laid out from the snapshot's own manifest.
 
 ## Sharing across threads
 

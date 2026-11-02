@@ -11,6 +11,7 @@ import {
     numArray,
     planGeneration,
     renameCandidates,
+    codedArray,
     renderField,
     singleStringRef,
     snapshotManifest,
@@ -100,6 +101,9 @@ describe("renderField", () => {
                 'fieldFromSignature("pairIndex:from=Uint32Array:1,to=Uint8Array:1")',
             ],
             ["bucketArray:Uint32Array:3", "bucketArray(numColumn(Uint32Array, 3))"],
+            ["coded:Int32Array", "codedArray(Int32Array)"],
+            ["coded:Uint16Array:delta", "codedArray(Uint16Array, { delta: true })"],
+            ["chunked:Int32Array:delta", "chunkedArray(Int32Array, { delta: true })"],
         ];
 
         for (const [signature, expected] of cases) {
@@ -190,6 +194,20 @@ describe("planGeneration", () => {
         expect(source).toContain('pending: ["stopLat"]');
         expect(source).toContain("// stopLat: num:Int32Array -> num:Float64Array");
         expect(source).toContain('previous.get<Int32Array>("stopLat")');
+    });
+
+    it("hints at the decoded reader when a coded field changes type", () => {
+        const { snapshot, journal } = initial({ ...baseFields, stopLat: codedArray(Int32Array, { delta: true }) });
+        const result = planGeneration({
+            compiled: defineSchema({ fields: baseFields }).compiled,
+            journal,
+            previous: snapshot,
+            out: "./amber",
+            importFrom: "bursztyn-db",
+            timestamp: TIMESTAMP,
+        });
+
+        expect(migrationSource(result)).toContain('previous.get<Int32Array>("stopLat")');
     });
 
     it("still bumps the version for a pure reorder", () => {

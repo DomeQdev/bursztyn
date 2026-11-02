@@ -27,6 +27,7 @@ import {
     type MigrationStep,
     type MigrationTarget,
 } from "./migrate.ts";
+import { openRangedWithSchema, type RangedOptions, type RangedSnapshot, type RangeRead } from "./ranged.ts";
 import { STRING_TABLE_SIGNATURE } from "./strings.ts";
 import type { NoInference, Readers, SchemaShape, SnapshotSource } from "./types.ts";
 
@@ -159,6 +160,15 @@ export class Schema<S extends SchemaShape> implements MigrationTarget<S> {
         }
 
         return createReadersFromHeader(this.compiled, header);
+    }
+
+    /**
+     * Opens a snapshot through `read` without holding it — see RangedSnapshot.
+     * The snapshot must be at this exact schema: there is nothing to migrate in
+     * bytes that were never fetched.
+     */
+    async openRanged(read: RangeRead, options: RangedOptions = {}): Promise<RangedSnapshot<S>> {
+        return openRangedWithSchema(this.compiled, read, options);
     }
 
     async migrate(

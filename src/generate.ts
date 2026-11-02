@@ -66,6 +66,13 @@ export const renderField = (signature: string, imports: Set<string>): string => 
         case "num":
             imports.add("numArray");
             return `numArray(${rest})`;
+        case "coded":
+        case "chunked": {
+            const name = kind === "coded" ? "codedArray" : "chunkedArray";
+            const [ctor, flag] = rest.split(":");
+            imports.add(name);
+            return flag === "delta" ? `${name}(${ctor}, { delta: true })` : `${name}(${ctor})`;
+        }
         case "hashLookup":
             imports.add("hashLookup");
             return rest.length > 0 ? `hashLookup({ verifyVia: "${rest}" })` : "hashLookup()";
@@ -94,6 +101,7 @@ const READER_TYPES: Record<string, string> = {
 
 const readerType = (signature: string): string | undefined => {
     if (signature.startsWith("num:")) return signature.slice(4);
+    if (signature.startsWith("coded:")) return signature.split(":")[1];
     return READER_TYPES[signature];
 };
 

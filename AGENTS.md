@@ -165,9 +165,12 @@ What to call inside `up()`, and in any snapshot builder:
 | `pairIndex({…})` | `.add(a, b, {col: v})` |
 | `sortedU32Index()` | `.add(key, value)` |
 | `trigramIndex()` | `.addEntry(rowIndex, name)` |
+| `codedArray(Ctor, { delta? })` | `.push(n)`, `.pushMany(arr)`, `.setFrom(arr)` |
+| `chunkedArray(Ctor, { delta? })` | `.push(n)` … `.endChunk()`, or `.addChunk([…])` |
 
 Every bucket-shaped builder needs one bucket per entity, in entity order — `addBucket([])` for an
-empty one. Skipping a bucket shifts every later row.
+empty one. Skipping a bucket shifts every later row. The same goes for chunks: `endChunk()` an empty
+one rather than skipping it, and close the last one — values left after it fail the build.
 
 ```ts
 // 0001_add_stop_bearing.ts — filled in
@@ -246,6 +249,8 @@ Migrations only run **forward**. A snapshot written by a newer build than the on
 | `SchemaMismatchError` | The snapshot predates this build. Use `open(bytes, { migrate: true })`, or rebuild it. The message prints the field-level diff. |
 | `UnknownSignatureError` | Written by a newer bursztyn, or by a custom field type this build does not register. |
 | `FormatError: … ended after N of M bytes` | Truncated file. |
+| `FormatError: Chunk N was not fetched` | A reader from `chunks(name, from, to)` holds only that run. Ask for a range that covers the chunk. |
+| "A ranged read cannot migrate" | `openRanged` needs a snapshot at the schema's exact version. Rebuild it, or read it whole with `open(bytes, { migrate: true })`. |
 
 **From the CLI:**
 
@@ -296,7 +301,7 @@ finished.
 ## Working on bursztyn itself
 
 ```
-bun test                  # 122 tests across 13 files
+bun test                  # 145 tests across 15 files
 bun run typecheck         # tsc --noEmit
 bun run build             # tsc -p tsconfig.build.json → dist/
 ```
@@ -313,7 +318,9 @@ dynamic import, so the library entry never pulls them in.
 | `layout.ts` | `compileSchema` — assigns section ids and computes the schema hash. |
 | `format.ts` | Binary header, section table, manifest, `assembleSnapshot`, `diffManifest`, reader construction. |
 | `builder.ts` | `SnapshotBuilder` — per-field builders, `carry()` for raw sections, `build()`/`buildShared()`. |
-| `fields/` | One file per field family — `flat.ts` (`numArray`, `stringRefArray`, `singleStringRef`, `rawBytes`), `hashLookup.ts`, `trigramIndex.ts`, `sortedU32Index.ts`, `bucketArray.ts` (plus `multiBucketArray`), `keyedIndex.ts`, `pairIndex.ts` — each holding its builder, reader and `Field`. `fields/index.ts` re-exports them. |
+| `fields/` | One file per field family — `flat.ts` (`numArray`, `stringRefArray`, `singleStringRef`, `rawBytes`), `hashLookup.ts`, `trigramIndex.ts`, `sortedU32Index.ts`, `bucketArray.ts` (plus `multiBucketArray`), `keyedIndex.ts`, `pairIndex.ts`, `coded.ts` (`codedArray`, `chunkedArray`) — each holding its builder, reader and `Field`. `fields/index.ts` re-exports them. |
+| `coder.ts` | The integer entropy coder behind `coded.ts`: zigzag (and delta), symbol plus extra bits, static rANS. |
+| `ranged.ts` | `RangedSnapshot`, `openRangedSnapshot` and `Schema.openRanged` — reading through a byte-range callback. |
 | `columns.ts` | Column specs (`u8()` … `stringRef()`) shared by the bucket and index families. |
 | `strings.ts` | `StringInterner` (write), `StringReader` (read), `stringTable()`. |
 | `utf8.ts` | Byte-level helpers the string table dedupes and verifies with, without decoding anything. |

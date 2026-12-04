@@ -86,9 +86,8 @@ export const renderField = (signature: string, imports: Set<string>): string => 
         case "pairIndex3":
             imports.add("pairIndex");
             return `pairIndex(${renderColumns(rest, imports)})`;
-        // A legacy "pairIndex:" or "pairIndex2:" has no constructor of its own
-        // on purpose, so it falls through to fieldFromSignature() and a
-        // mid-chain step keeps rebuilding the layout the old snapshot holds.
+        // Anything without a constructor of its own — a field type registered
+        // after this was written — still round-trips through its signature.
         default:
             imports.add("fieldFromSignature");
             return `fieldFromSignature("${signature}")`;

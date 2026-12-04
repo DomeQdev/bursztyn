@@ -11,7 +11,7 @@ import {
     stringTable,
     UnknownSignatureError,
 } from "../index.ts";
-import { decodeIntegers, encodeIntegers } from "../coder.ts";
+import { decodeInt32, decodeIntegers, encodeIntegers } from "../coder.ts";
 
 const roundTrip = (values: number[], delta: boolean) =>
     Array.from(decodeIntegers(encodeIntegers(values, delta), delta));
@@ -59,6 +59,50 @@ describe("integer coder", () => {
     it("says a truncated section is truncated instead of decoding garbage", () => {
         const bytes = encodeIntegers([1_000_000, 2, 3_000_000], false);
         expect(() => decodeIntegers(bytes.subarray(0, bytes.length - 2), false)).toThrow(FormatError);
+        expect(() => decodeInt32(bytes.subarray(0, bytes.length - 2), false)).toThrow(FormatError);
+
+        // Cut anywhere — inside the header, the frequency table or the rANS
+        // stream — a section either says so or, at worst, decodes to the
+        // right number of values. It never reads past what it was given.
+        const long = encodeIntegers(Array.from({ length: 300 }, (_, i) => (i * 7919) % 5000), true);
+        for (let cut = 0; cut < long.length; cut++) {
+            try {
+                expect(decodeIntegers(long.subarray(0, cut), true).length).toBe(300);
+            } catch (error) {
+                expect(error).toBeInstanceOf(FormatError);
+            }
+        }
+    });
+
+    it("codes a typed column to the same bytes as the plain numbers in it", () => {
+        let seed = 99;
+        const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+        const columns = [
+            Int32Array.from({ length: 5000 }, () => random() | 0),
+            Int32Array.from({ length: 5000 }, (_, i) => i * 37 - 90_000),
+            Uint32Array.from({ length: 5000 }, () => random()),
+            Uint32Array.from({ length: 5000 }, () => random() >>> 3),
+            Uint16Array.from({ length: 5000 }, () => random() >>> 16),
+            Int8Array.from({ length: 5000 }, () => (random() >>> 24) - 128),
+            Uint8Array.from({ length: 5000 }, () => random() % 9),
+            new Int32Array([-(2 ** 31), 2 ** 31 - 1, -(2 ** 31), 0, 2 ** 31 - 1]),
+            new Uint32Array([2 ** 32 - 1, 0, 2 ** 32 - 1, 2 ** 31, 2 ** 31 - 1]),
+            new Int32Array(1000),
+        ];
+        for (const column of columns) {
+            for (const delta of [false, true]) {
+                const bytes = encodeIntegers(column, delta);
+                expect(Array.from(bytes)).toEqual(Array.from(encodeIntegers(Array.from(column), delta)));
+                expect(Array.from(decodeIntegers(bytes, delta))).toEqual(Array.from(column));
+
+                // The 32-bit decode wraps a value past 2^31 on the way in and
+                // the unsigned view unwraps it on the way out.
+                const narrow = decodeInt32(bytes, delta);
+                const Ctor = column.constructor as Uint32ArrayConstructor;
+                const back = Ctor.BYTES_PER_ELEMENT === 4 ? new Ctor(narrow.buffer) : new Ctor(narrow);
+                expect(Array.from(back)).toEqual(Array.from(column));
+            }
+        }
     });
 });
 

@@ -1,15 +1,13 @@
 import type { AnyTypedArray, BuilderContext, Field, FieldSection, ReaderContext } from "../types.ts";
 import { NumberBuffer, U32Buffer } from "../growable.ts";
-import type { StringInterner, StringReader } from "../strings.ts";
+import type { StringInterner } from "../strings.ts";
 import {
     ColumnStore,
     columnsSignature,
     readColumns,
-    readColumnValue,
     type Columns,
     type ColumnSpec,
     type ColumnView,
-    type ColumnReadValue,
     type ColumnWriteValue,
 } from "../columns.ts";
 
@@ -72,14 +70,19 @@ export class BucketArrayBuilder<S extends ColumnSpec> {
     }
 }
 
+/**
+ * A bucket is read in place: `slice(i)` is a view of it, and `ptr` / `data` are
+ * there for a loop that would rather not create one. There is deliberately no
+ * per-item accessor — one that resolved strings and unpacked strides for the
+ * caller was the slowest way to walk a bucket, and the views already say it all.
+ */
 export class BucketArrayReader<S extends ColumnSpec> {
     private readonly stride: number;
 
     constructor(
         public readonly ptr: Uint32Array,
         public readonly data: ColumnView<S>,
-        private readonly spec: S,
-        private readonly strings: StringReader,
+        spec: S,
     ) {
         this.stride = spec.kind === "num" ? spec.stride : 1;
     }
@@ -103,11 +106,6 @@ export class BucketArrayReader<S extends ColumnSpec> {
         const end = this.ptr[bucketIdx + 1] * stride;
         return data.subarray(start, end) as ColumnView<S>;
     }
-
-    get(bucketIdx: number, itemIdx: number): ColumnReadValue<S> {
-        const offset = this.ptr[bucketIdx] + itemIdx;
-        return readColumnValue(this.spec, this.data, offset, this.strings);
-    }
 }
 
 class BucketArrayField<S extends ColumnSpec> implements Field<BucketArrayBuilder<S>, BucketArrayReader<S>> {
@@ -129,7 +127,7 @@ class BucketArrayField<S extends ColumnSpec> implements Field<BucketArrayBuilder
             this.spec.kind === "num"
                 ? (ctx.view(1, this.spec.ctor as any) as ColumnView<S>)
                 : (ctx.view(1, Uint32Array) as ColumnView<S>);
-        return new BucketArrayReader(ptr, data, this.spec, ctx.strings);
+        return new BucketArrayReader(ptr, data, this.spec);
     }
 }
 
@@ -186,7 +184,6 @@ interface MultiBucketBase<C extends Columns> {
     readonly bucketCount: number;
     range(bucketIdx: number): { start: number; end: number };
     bucketLength(bucketIdx: number): number;
-    get(bucketIdx: number, itemIdx: number): { [K in keyof C]: ColumnReadValue<C[K]> };
 }
 
 class MultiBucketArrayField<C extends Columns> implements Field<
@@ -194,13 +191,9 @@ class MultiBucketArrayField<C extends Columns> implements Field<
     MultiBucketArrayReader<C>
 > {
     readonly sectionCount: number;
-    private readonly keys: string[];
-    private readonly specs: ColumnSpec[];
 
     constructor(private columns: C) {
-        this.keys = Object.keys(columns);
-        this.specs = this.keys.map((key) => columns[key]);
-        this.sectionCount = 1 + this.keys.length;
+        this.sectionCount = 1 + Object.keys(columns).length;
     }
     signature() {
         return `multiBucketArray:${columnsSignature(this.columns)}`;
@@ -215,9 +208,6 @@ class MultiBucketArrayField<C extends Columns> implements Field<
     createReader(ctx: ReaderContext): MultiBucketArrayReader<C> {
         const ptr = ctx.view(0, Uint32Array);
         const cols = readColumns(this.columns, ctx, 1) as Record<string, AnyTypedArray>;
-        const keys = this.keys;
-        const specs = this.specs;
-        const strings = ctx.strings;
 
         const base: MultiBucketBase<C> = {
             ptr,
@@ -229,17 +219,6 @@ class MultiBucketArrayField<C extends Columns> implements Field<
             },
             bucketLength(bucketIdx) {
                 return ptr[bucketIdx + 1] - ptr[bucketIdx];
-            },
-            get(bucketIdx, itemIdx) {
-                const offset = ptr[bucketIdx] + itemIdx;
-                const result: Record<string, unknown> = {};
-                // keys/specs are resolved once when the field is built, not on
-                // every read: this used to call Object.keys() per get().
-                for (let i = 0; i < keys.length; i++) {
-                    const key = keys[i];
-                    result[key] = readColumnValue(specs[i], cols[key] as any, offset, strings);
-                }
-                return result as { [K in keyof C]: ColumnReadValue<C[K]> };
             },
         };
         return Object.assign(base, cols) as MultiBucketArrayReader<C>;

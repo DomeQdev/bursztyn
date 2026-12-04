@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { hashStringToBigint, TrigramIndexBuilder, TrigramIndexReader } from "../index.ts";
+import { hashState, hashString, TrigramIndexBuilder, TrigramIndexReader } from "../index.ts";
+import { hashTrigram } from "../hash.ts";
 
 describe("TrigramIndexReader", () => {
     const build = (names: [number, string][]): TrigramIndexReader => {
@@ -107,26 +108,34 @@ describe("TrigramIndexReader", () => {
         }
     });
 
-    it("builds the same index from text as from precomputed trigram hashes", () => {
-        // addEntry lowercases ASCII per code unit and hashes code units
-        // directly; addHash is the reference path through hashString. Both
-        // must land every trigram in the same bucket, byte for byte.
+    it("hashes a trigram's code units exactly as the reader hashes its text", () => {
+        // The builder hashes three code units it has lowercased itself; the
+        // reader hashes a slice of its lowered query. The two never share a
+        // code path, so they are held to the same answer here, trigram by
+        // trigram, and then end to end: every trigram of every name has to
+        // lead back to that name.
         const names = ["Dworzec GŁÓWNY", "ŻABKA", "Rondo ONZ", "ab", "a", "banana", "İstanbul", "Plac Zamkowy"];
-        const viaText = new TrigramIndexBuilder();
-        const viaHash = new TrigramIndexBuilder();
 
+        for (const name of names) {
+            for (const trigram of trigramsOf(name)) {
+                hashTrigram(
+                    trigram.charCodeAt(0),
+                    trigram.length > 1 ? trigram.charCodeAt(1) : 0,
+                    trigram.length > 2 ? trigram.charCodeAt(2) : 0,
+                    trigram.length,
+                );
+                const { lo, hi } = hashState;
+                hashString(trigram);
+                expect([trigram, lo, hi]).toEqual([trigram, hashState.lo, hashState.hi]);
+            }
+        }
+
+        const reader = build(names.map((name, idx) => [idx, name]));
         names.forEach((name, idx) => {
-            viaText.addEntry(idx, name);
-            for (const trigram of trigramsOf(name)) viaHash.addHash(hashStringToBigint(trigram), idx);
+            for (const trigram of trigramsOf(name)) {
+                expect(reader.search(trigram).map((hit) => hit.idx)).toContain(idx);
+            }
         });
-
-        const a = viaText.finalize();
-        const b = viaHash.finalize();
-        expect(a.keysLow).toEqual(b.keysLow);
-        expect(a.keysHigh).toEqual(b.keysHigh);
-        expect(a.values).toEqual(b.values);
-        expect(a.ptr).toEqual(b.ptr);
-        expect(a.data).toEqual(b.data);
     });
 
     it("matches regardless of case, in ASCII and beyond", () => {

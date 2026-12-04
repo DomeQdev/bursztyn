@@ -46,10 +46,25 @@ export class SnapshotBuilder<S extends SchemaShape = SchemaShape> {
     }
 
     emit(): EmittedField[] {
-        return this.compiled.layout.map((entry) => {
+        return Array.from(this.emitEach());
+    }
+
+    /**
+     * The fields one at a time, each finalised only when it is asked for.
+     *
+     * Finalising is where an index turns into its tables — a hash lookup into
+     * three columns of up to three times as many slots as it has keys — so
+     * doing every field before the first byte is written holds all of that at
+     * once. A consumer
+     * that writes a field and lets go of it before pulling the next (see
+     * `writeSnapshotFile`) never holds more than one.
+     */
+    *emitEach(): Generator<EmittedField, void, undefined> {
+        for (const entry of this.compiled.layout) {
             const carried = this.carried.get(entry.name);
             if (carried) {
-                return { name: entry.name, signature: entry.signature, sections: carried };
+                yield { name: entry.name, signature: entry.signature, sections: carried };
+                continue;
             }
 
             const sections = entry.field.finalize((this.builders as any)[entry.name], entry.name);
@@ -59,12 +74,12 @@ export class SnapshotBuilder<S extends SchemaShape = SchemaShape> {
                 );
             }
 
-            return {
+            yield {
                 name: entry.name,
                 signature: entry.signature,
                 sections: sections.map((section) => asBytes(section.data)),
             };
-        });
+        }
     }
 
     build(): Uint8Array {

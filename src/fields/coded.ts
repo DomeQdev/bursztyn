@@ -5,7 +5,7 @@
 // the column into chunks that decode on their own and sit back to back, so a
 // run of chunks is one contiguous byte range (see openRangedSnapshot).
 import type { BuilderContext, Field, FieldSection, ReaderContext } from "../types.ts";
-import { decodeIntegers, encodeIntegers } from "../coder.ts";
+import { decodeInt32, encodeIntegers } from "../coder.ts";
 import { BursztynError, FormatError } from "../errors.ts";
 import { NumberBuffer, U32Buffer } from "../growable.ts";
 import { NumArrayBuilder } from "./flat.ts";
@@ -41,6 +41,19 @@ const codedSignature = (kind: "coded" | "chunked", ctor: IntegerArrayConstructor
     return `${kind}:${ctor.name}${delta ? ":delta" : ""}`;
 };
 
+// A coded column is 32 bits wide at most, so it decodes into an Int32Array: a
+// 32-bit column then *is* that buffer, and a narrower one is a native copy out
+// of it. Decoding into a Float64Array and converting, as this did, held eight
+// bytes a value for the length of a pass that existed only to throw them away.
+const decodeAs = <T>(
+    ctor: { new (source: ArrayLike<number> | ArrayBufferLike): T; BYTES_PER_ELEMENT?: number },
+    data: Uint8Array,
+    delta: boolean,
+): T => {
+    const values = decodeInt32(data, delta);
+    return ctor.BYTES_PER_ELEMENT === 4 ? new ctor(values.buffer) : new ctor(values);
+};
+
 class CodedArrayField<TA extends IntegerArrayConstructor> implements Field<
     NumArrayBuilder,
     InstanceType<TA>
@@ -66,7 +79,7 @@ class CodedArrayField<TA extends IntegerArrayConstructor> implements Field<
         return [{ data: encodeIntegers(builder.finalize() as ArrayLike<number>, this.delta) }];
     }
     createReader(ctx: ReaderContext): InstanceType<TA> {
-        return new this.ctor(decodeIntegers(ctx.sections[0], this.delta)) as InstanceType<TA>;
+        return decodeAs<InstanceType<TA>>(this.ctor as any, ctx.sections[0], this.delta);
     }
 }
 
@@ -159,7 +172,7 @@ export class ChunkedArrayReader<T> {
                 `Chunk ${index} was not fetched — ask chunks() for a range that covers it.`,
             );
         }
-        return new this.ctor(decodeIntegers(this.data.subarray(start, end), this.delta));
+        return decodeAs<T>(this.ctor as any, this.data.subarray(start, end), this.delta);
     }
 }
 

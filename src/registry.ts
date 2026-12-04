@@ -1,5 +1,5 @@
 import { numColumn, stringRef, type ColumnSpec, type Columns } from "./columns.ts";
-import { UnknownSignatureError } from "./errors.ts";
+import { RetiredSignatureError, UnknownSignatureError } from "./errors.ts";
 import {
     bucketArray,
     chunkedArray,
@@ -9,7 +9,6 @@ import {
     multiBucketArray,
     numArray,
     pairIndex,
-    pairIndexLegacy,
     rawBytes,
     singleStringRef,
     sortedU32Index,
@@ -108,13 +107,12 @@ export const fieldFromSignature = (signature: string): Field<any, any> => {
             return multiBucketArray(columnsFromTags(rest, signature));
         case "pairIndex3":
             return pairIndex(columnsFromTags(rest, signature));
-        // Snapshots written under an earlier key placement. Only ever reached
-        // through a manifest, never through a schema, so an old file still
-        // opens and still migrates.
+        // The two key placements before `pairIndex3`. 1.x kept them readable so
+        // a snapshot could be migrated off them; 2.0 reads only the current
+        // one, and says how to get there rather than "unknown".
         case "pairIndex2":
-            return pairIndexLegacy(columnsFromTags(rest, signature), 2);
         case "pairIndex":
-            return pairIndexLegacy(columnsFromTags(rest, signature), 1);
+            throw new RetiredSignatureError(signature, "pairIndex3");
         default:
             throw new UnknownSignatureError(signature);
     }

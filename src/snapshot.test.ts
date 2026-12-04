@@ -91,10 +91,11 @@ describe("snapshot roundtrip", () => {
         expect(readers.stopLookup.find("missing")).toBeUndefined();
         expect(Array.from(readers.stopRoutes.slice(0))).toEqual([1, 2, 3]);
         expect(readers.stopRoutes.bucketLength(1)).toBe(0);
-        expect(readers.stopEntrances.get(0, 0)).toEqual({
-            name: "Wejście A",
-            location: [21_000_000, 52_000_000],
-        });
+        const entrance = readers.stopEntrances.ptr[0];
+        expect(readers.strings.get(readers.stopEntrances.name[entrance])).toBe("Wejście A");
+        expect(Array.from(readers.stopEntrances.location.subarray(entrance * 2, entrance * 2 + 2))).toEqual([
+            21_000_000, 52_000_000,
+        ]);
         expect(readers.segments.find(4, 7)).toEqual({ from: 100, to: 200 });
         expect(readers.trigrams.search("Centralny")[0].idx).toBe(0);
         expect(readers.sorted.find(77)).toBe(5);

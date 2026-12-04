@@ -101,6 +101,7 @@ export {
     formatDiff,
     MigrationDataLossError,
     MigrationPathError,
+    RetiredSignatureError,
     SchemaMismatchError,
     UnknownSignatureError,
     type FieldDiff,
@@ -117,7 +118,6 @@ export {
     multiBucketArray,
     numArray,
     pairIndex,
-    pairIndexLegacy,
     rawBytes,
     singleStringRef,
     sortedU32Index,
@@ -146,11 +146,9 @@ export {
     type CodedOptions,
     type IntegerArrayConstructor,
     type MultiBucketArrayReader,
-    type PairKeyLayout,
 } from "./fields/index.ts";
 
 export {
-    assertNumericRange,
     f32,
     f64,
     i8,
@@ -173,7 +171,7 @@ export {
 
 export { fieldFromSignature } from "./registry.ts";
 
-export { fmix32, hashString, hashStringToBigint, splitHash } from "./hash.ts";
+export { fmix32, hashChars, hashPair, hashState, hashString } from "./hash.ts";
 
 export type {
     AnyTypedArray,

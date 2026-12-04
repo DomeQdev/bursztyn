@@ -17,6 +17,51 @@ export const rangeOf = (ctor: TypedArrayConstructor): [min: number, max: number]
 
 const INITIAL_CAPACITY = 8;
 
+type Transfer = (this: ArrayBufferLike, newByteLength: number) => ArrayBuffer;
+
+// Growing through `ArrayBuffer.prototype.transfer` detaches the old buffer, so
+// its memory goes back the moment the new one exists instead of whenever the
+// collector next looks. Which engine that helps was measured, not assumed, on
+// four u32 columns of 40 million pushes each:
+//
+//   JavaScriptCore   copy 1370-1510 MB peak   transfer 1045 MB   same time
+//   V8               copy  917 MB peak        transfer 1200 MB   15-30% slower
+//
+// JavaScriptCore lets the outgrown buffers pile up; V8 already reclaims them
+// promptly, and its `transfer` commits the whole zeroed tail up front where a
+// fresh allocation leaves untouched pages unmapped. So this is used on Bun
+// only, and everything else keeps the copy.
+const transfer: Transfer | undefined =
+    typeof (globalThis as { Bun?: unknown }).Bun !== "undefined"
+        ? (ArrayBuffer.prototype as { transfer?: Transfer }).transfer
+        : undefined;
+
+/**
+ * `data` with room for `capacity` elements, keeping the first `used`.
+ *
+ * `detach` says nobody outside the buffer holds a view of it. A view handed out
+ * through `view` has to stay readable after a later push — that is what it did
+ * when growing always copied — so a buffer that has been looked at grows by
+ * copy once, and is private again afterwards.
+ */
+const regrow = <T extends AnyTypedArray>(data: T, used: number, capacity: number, detach: boolean): T => {
+    const ctor = data.constructor as unknown as { new (source: number | ArrayBufferLike): T };
+
+    if (detach && transfer !== undefined) {
+        return new ctor(transfer.call(data.buffer, capacity * data.BYTES_PER_ELEMENT));
+    }
+
+    const next = new ctor(capacity);
+    (next as Uint8Array).set(data.subarray(0, used) as Uint8Array);
+    return next;
+};
+
+// Doubling for a push; exactly what was asked for when a bulk append needs more
+// than that. A column filled through one `setFrom` used to be rounded up to the
+// next power of two above its size — up to twice the memory, for nothing.
+const nextCapacity = (current: number, needed: number): number =>
+    Math.max(needed, current === 0 ? INITIAL_CAPACITY : current * 2);
+
 /**
  * An append-only typed array that grows geometrically.
  *
@@ -42,6 +87,8 @@ const INITIAL_CAPACITY = 8;
 export class NumberBuffer {
     private data: AnyTypedArray;
     private len = 0;
+    /** A view of the current buffer has been handed out; see `regrow`. */
+    private exposed = false;
     private readonly min: number;
     private readonly max: number;
 
@@ -62,16 +109,13 @@ export class NumberBuffer {
 
     /** A live view of the elements written so far. Not a copy. */
     get view(): AnyTypedArray {
+        this.exposed = true;
         return this.data.subarray(0, this.len) as AnyTypedArray;
     }
 
     private grow(needed: number) {
-        let capacity = this.data.length === 0 ? INITIAL_CAPACITY : this.data.length;
-        while (capacity < needed) capacity *= 2;
-
-        const next = new this.ctor(capacity) as AnyTypedArray;
-        (next as Uint8Array).set(this.data.subarray(0, this.len) as Uint8Array);
-        this.data = next;
+        this.data = regrow(this.data, this.len, nextCapacity(this.data.length, needed), !this.exposed);
+        this.exposed = false;
     }
 
     reserve(extra: number) {
@@ -161,6 +205,7 @@ export class NumberBuffer {
 export class U32Buffer {
     private data: Uint32Array;
     private len = 0;
+    private exposed = false;
 
     constructor(capacity = 0) {
         this.data = new Uint32Array(capacity);
@@ -171,6 +216,7 @@ export class U32Buffer {
     }
 
     get view(): Uint32Array {
+        this.exposed = true;
         return this.data.subarray(0, this.len);
     }
 
@@ -188,12 +234,12 @@ export class U32Buffer {
     }
 
     push(value: number) {
-        if (this.len === this.data.length) {
-            const capacity = this.len === 0 ? INITIAL_CAPACITY : this.len * 2;
-            const next = new Uint32Array(capacity);
-            next.set(this.data.subarray(0, this.len));
-            this.data = next;
-        }
+        if (this.len === this.data.length) this.grow();
         this.data[this.len++] = value;
+    }
+
+    private grow() {
+        this.data = regrow(this.data, this.len, nextCapacity(this.data.length, this.len + 1), !this.exposed);
+        this.exposed = false;
     }
 }

@@ -160,7 +160,7 @@ What to call inside `up()`, and in any snapshot builder:
 | `rawBytes()` | `.set(u8)` |
 | `bucketArray(spec)` | `.addBucket([…])`, or `.push(v)` … `.endBucket()` |
 | `multiBucketArray({…})` | `.addBucket([{col: v}, …])`, or `.push({col: v})` … `.endBucket()` |
-| `hashLookup({ verifyVia })` | `.add(key, rowIndex)` |
+| `hashLookup({ verifyVia })` | `.add(key, rowIndex)`, or `.addPair(prefix, suffix, rowIndex)` for a key in two parts |
 | `keyedIndex(spec)` | `.add(key, values)` |
 | `pairIndex({…})` | `.add(a, b, {col: v})` |
 | `sortedU32Index()` | `.add(key, value)` |
@@ -248,6 +248,7 @@ Migrations only run **forward**. A snapshot written by a newer build than the on
 | --- | --- |
 | `SchemaMismatchError` | The snapshot predates this build. Use `open(bytes, { migrate: true })`, or rebuild it. The message prints the field-level diff. |
 | `UnknownSignatureError` | Written by a newer bursztyn, or by a custom field type this build does not register. |
+| `RetiredSignatureError` | The snapshot holds a field layout 2.0 dropped (`pairIndex:` / `pairIndex2:`). Open it once with bursztyn-db 1.x and write it back — the project's migrations move it to `pairIndex3` — or rebuild it. It also surfaces while migrating, since a migration reads the old snapshot first. |
 | `FormatError: … ended after N of M bytes` | Truncated file. |
 | `FormatError: Chunk N was not fetched` | A reader from `chunks(name, from, to)` holds only that run. Ask for a range that covers the chunk. |
 | "A ranged read cannot migrate" | `openRanged` needs a snapshot at the schema's exact version. Rebuild it, or read it whole with `open(bytes, { migrate: true })`. |
@@ -301,7 +302,7 @@ finished.
 ## Working on bursztyn itself
 
 ```
-bun test                  # 145 tests across 15 files
+bun test                  # 159 tests across 15 files
 bun run typecheck         # tsc --noEmit
 bun run build             # tsc -p tsconfig.build.json → dist/
 ```
@@ -316,7 +317,9 @@ dynamic import, so the library entry never pulls them in.
 | --- | --- |
 | `types.ts` | The `Field` interface every field type implements, and the `Builders`/`Readers` mapped types. |
 | `layout.ts` | `compileSchema` — assigns section ids and computes the schema hash. |
-| `format.ts` | Binary header, section table, manifest, `assembleSnapshot`, `diffManifest`, reader construction. |
+| `format.ts` | Binary header, section table, manifest, `assembleSnapshot` (and the `createPrefix` / `placeSection` it shares with the streamed write), `diffManifest`, reader construction. |
+| `growable.ts` | `NumberBuffer` and `U32Buffer`, the append-only typed arrays every builder writes into. |
+| `hash.ts` | The 64-bit string hash behind every lookup, as two u32 halves in `hashState`. Its output is on disk. |
 | `builder.ts` | `SnapshotBuilder` — per-field builders, `carry()` for raw sections, `build()`/`buildShared()`. |
 | `fields/` | One file per field family — `flat.ts` (`numArray`, `stringRefArray`, `singleStringRef`, `rawBytes`), `hashLookup.ts`, `trigramIndex.ts`, `sortedU32Index.ts`, `bucketArray.ts` (plus `multiBucketArray`), `keyedIndex.ts`, `pairIndex.ts`, `coded.ts` (`codedArray`, `chunkedArray`) — each holding its builder, reader and `Field`. `fields/index.ts` re-exports them. |
 | `coder.ts` | The integer entropy coder behind `coded.ts`: zigzag (and delta), symbol plus extra bits, static rANS. |
@@ -333,7 +336,7 @@ dynamic import, so the library entry never pulls them in.
 | `config.ts` | `bursztyn.config.json` → targets, including name derivation and collision checks. |
 | `cli.ts` | The bin entry: usage text and command dispatch. |
 | `cli/` | `terminal.ts` (argv, colours, output), `load.ts` (config, schema module, the Bun re-exec, journal), and one file per command: `generate.ts`, `status.ts`, `inspect.ts`. |
-| `io.ts` | File helpers, including the unzeroed-buffer read and the header-only read. |
+| `io.ts` | File helpers, including the unzeroed-buffer read, the header-only read, and the field-by-field write of a builder. |
 
 ### Compatibility contract
 
@@ -341,8 +344,11 @@ Two things are load-bearing for every snapshot ever written:
 
 1. **Signature strings** (`num:Int32Array`, `hashLookup:stopId`, `bucketArray:Uint32Array:1`, …).
    They go into the manifest and into `fieldFromSignature`. Changing one orphans existing snapshots.
-   When a field type's meaning has to change, add a new signature and keep the old one readable —
-   `pairIndex2` / `pairIndexLegacy` is the worked example.
+   When a field type's meaning has to change, add a new signature and keep the old one readable for
+   the rest of that major version, so projects can migrate off it — `pairIndex` → `pairIndex2` →
+   `pairIndex3` is the worked example. Only a major version retires a signature, and then the
+   registry throws `RetiredSignatureError` for it by name instead of forgetting it: the message has
+   to say "open it with the previous major", not "written by a newer bursztyn".
 2. **The hash inputs** in `compileSchema` (`name:signature:startSection:sectionCount`, summed).
    Changing the formula invalidates every recorded hash in every `meta/` folder in the world.
 

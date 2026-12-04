@@ -1,5 +1,5 @@
 import type { Field, FieldSection, ReaderContext } from "../types.ts";
-import { hashChars, hashState, hashTrigram, splitHash } from "../hash.ts";
+import { hashChars, hashState, hashTrigram } from "../hash.ts";
 import { U32Buffer } from "../growable.ts";
 import { buildHashTable } from "./hashLookup.ts";
 
@@ -84,11 +84,6 @@ export class TrigramIndexBuilder {
             }
             this.post(this.bucketOfChars(c0, c1, c2, width), entityIdx);
         }
-    }
-
-    addHash(hash: bigint, entityIdx: number) {
-        splitHash(hash);
-        this.post(this.bucketOfHash(hashState.lo, hashState.hi), entityIdx);
     }
 
     private bucketOfChars(c0: number, c1: number, c2: number, width: number): number {

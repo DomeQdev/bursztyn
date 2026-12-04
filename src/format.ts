@@ -47,46 +47,35 @@ export interface EmittedField {
     sections: Uint8Array[];
 }
 
-export const assembleSnapshot = (
-    fields: EmittedField[],
+/**
+ * Everything in a snapshot that comes before its payload: the fixed header, the
+ * section table and the manifest, zero padded up to where the first section
+ * starts. `sectionTable` is a view into `bytes`, to be filled in as sections
+ * are placed.
+ *
+ * All of it but the table is known from the schema alone, which is what lets a
+ * snapshot be written to disk one field at a time — the payload first, this
+ * last — instead of being assembled in memory beforehand.
+ */
+export interface SnapshotPrefix {
+    bytes: Uint8Array;
+    sectionTable: Uint32Array;
+}
+
+export const createPrefix = (
+    manifest: readonly ManifestEntry[],
     schemaHash: bigint,
     schemaVersion: number,
-    allocate: (byteLength: number) => ArrayBufferLike = (byteLength) => new ArrayBuffer(byteLength),
-): Uint8Array => {
-    const manifest: ManifestEntry[] = fields.map(({ name, signature, sections }) => ({
-        name,
-        signature,
-        sectionCount: sections.length,
-    }));
-
+): SnapshotPrefix => {
     const manifestBytes = ENCODER.encode(
         JSON.stringify(manifest.map((e) => [e.name, e.signature, e.sectionCount])),
     );
 
     let sectionCount = 0;
-    for (const field of fields) sectionCount += field.sections.length;
+    for (const entry of manifest) sectionCount += entry.sectionCount;
 
     const manifestOffset = FIXED_HEADER_BYTES + sectionCount * 8;
-    const sectionTable = new Uint32Array(sectionCount * 2);
-
-    let offset = alignUp(manifestOffset + manifestBytes.byteLength);
-    let sectionId = 0;
-
-    for (const field of fields) {
-        for (const section of field.sections) {
-            offset = alignUp(offset);
-            sectionTable[sectionId * 2] = offset;
-            sectionTable[sectionId * 2 + 1] = section.byteLength;
-            offset += section.byteLength;
-            sectionId++;
-        }
-    }
-
-    if (offset > 0xffffffff) {
-        throw new FormatError(`Snapshot is ${offset} bytes; the section table addresses at most 4 GiB.`);
-    }
-
-    const bytes = new Uint8Array(allocate(offset));
+    const bytes = new Uint8Array(alignUp(manifestOffset + manifestBytes.byteLength));
     const view = new DataView(bytes.buffer);
 
     view.setUint32(0, MAGIC, true);
@@ -97,9 +86,58 @@ export const assembleSnapshot = (
     view.setUint32(20, sectionCount, true);
     view.setUint32(24, manifestOffset, true);
     view.setUint32(28, manifestBytes.byteLength, true);
-
-    bytes.set(new Uint8Array(sectionTable.buffer), FIXED_HEADER_BYTES);
     bytes.set(manifestBytes, manifestOffset);
+
+    return { bytes, sectionTable: new Uint32Array(bytes.buffer, FIXED_HEADER_BYTES, sectionCount * 2) };
+};
+
+/**
+ * Records where section `sectionId` goes, given where the previous one ended.
+ * Returns its offset; the snapshot then ends at `offset + byteLength`.
+ */
+export const placeSection = (
+    sectionTable: Uint32Array,
+    sectionId: number,
+    end: number,
+    byteLength: number,
+): number => {
+    const offset = alignUp(end);
+    sectionTable[sectionId * 2] = offset;
+    sectionTable[sectionId * 2 + 1] = byteLength;
+    return offset;
+};
+
+export const MAX_SNAPSHOT_BYTES = 0xffffffff;
+
+export const assembleSnapshot = (
+    fields: EmittedField[],
+    schemaHash: bigint,
+    schemaVersion: number,
+    allocate: (byteLength: number) => ArrayBufferLike = (byteLength) => new ArrayBuffer(byteLength),
+): Uint8Array => {
+    const prefix = createPrefix(
+        fields.map(({ name, signature, sections }) => ({ name, signature, sectionCount: sections.length })),
+        schemaHash,
+        schemaVersion,
+    );
+    const sectionTable = prefix.sectionTable;
+
+    let end = prefix.bytes.byteLength;
+    let sectionId = 0;
+
+    for (const field of fields) {
+        for (const section of field.sections) {
+            end = placeSection(sectionTable, sectionId, end, section.byteLength) + section.byteLength;
+            sectionId++;
+        }
+    }
+
+    if (end > MAX_SNAPSHOT_BYTES) {
+        throw new FormatError(`Snapshot is ${end} bytes; the section table addresses at most 4 GiB.`);
+    }
+
+    const bytes = new Uint8Array(allocate(end));
+    bytes.set(prefix.bytes, 0);
 
     sectionId = 0;
     for (const field of fields) {

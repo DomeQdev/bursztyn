@@ -28,8 +28,18 @@ export class KeyedIndexBuilder<S extends ColumnSpec> {
 export class KeyedIndexReader<S extends ColumnSpec> {
     constructor(
         private lookup: HashLookupReader,
-        private buckets: BucketArrayReader<S>,
+        /** The lists themselves, indexed by what `findIndex` returns. */
+        public readonly buckets: BucketArrayReader<S>,
     ) {}
+
+    /**
+     * The bucket `key` was added as, or `undefined`. `buckets.ptr` and
+     * `buckets.data` then read the list in place, without the typed-array view
+     * `find` creates per call — a quarter of what a hit costs.
+     */
+    findIndex(key: string): number | undefined {
+        return this.lookup.find(key);
+    }
 
     find(key: string): ColumnView<S> | undefined {
         const bucketIdx = this.lookup.find(key);
@@ -68,7 +78,7 @@ class KeyedIndexField<S extends ColumnSpec> implements Field<KeyedIndexBuilder<S
             this.spec.kind === "num"
                 ? (ctx.view(4, this.spec.ctor as any) as ColumnView<S>)
                 : (ctx.view(4, Uint32Array) as ColumnView<S>);
-        const buckets = new BucketArrayReader(ptr, data, this.spec, ctx.strings);
+        const buckets = new BucketArrayReader(ptr, data, this.spec);
         return new KeyedIndexReader(lookup, buckets);
     }
 }

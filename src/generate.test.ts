@@ -92,14 +92,6 @@ describe("renderField", () => {
             ["keyedIndex:Int32Array:2", "keyedIndex(i32Pair())"],
             ["multiBucketArray:name=strRef,location=Int32Array:2", "multiBucketArray({ name: stringRef(), location: i32Pair() })"],
             ["pairIndex3:from=Uint32Array:1,to=Uint8Array:1", "pairIndex({ from: u32(), to: u8() })"],
-            [
-                "pairIndex2:from=Uint32Array:1,to=Uint8Array:1",
-                'fieldFromSignature("pairIndex2:from=Uint32Array:1,to=Uint8Array:1")',
-            ],
-            [
-                "pairIndex:from=Uint32Array:1,to=Uint8Array:1",
-                'fieldFromSignature("pairIndex:from=Uint32Array:1,to=Uint8Array:1")',
-            ],
             ["bucketArray:Uint32Array:3", "bucketArray(numColumn(Uint32Array, 3))"],
             ["coded:Int32Array", "codedArray(Int32Array)"],
             ["coded:Uint16Array:delta", "codedArray(Uint16Array, { delta: true })"],

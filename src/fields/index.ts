@@ -32,4 +32,4 @@ export {
     type CodedOptions,
     type IntegerArrayConstructor,
 } from "./coded.ts";
-export { pairIndex, pairIndexLegacy, PairIndexBuilder, PairIndexReader, type PairKeyLayout } from "./pairIndex.ts";
+export { pairIndex, PairIndexBuilder, PairIndexReader } from "./pairIndex.ts";

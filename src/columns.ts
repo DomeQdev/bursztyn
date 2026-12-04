@@ -1,24 +1,6 @@
-import { NumberBuffer, rangeOf, U32Buffer } from "./growable.ts";
+import { NumberBuffer, U32Buffer } from "./growable.ts";
 import type { AnyTypedArray, ReaderContext, TypedArrayConstructor } from "./types.ts";
 import type { StringInterner, StringReader } from "./strings.ts";
-
-export function assertNumericRange(
-    ctor: TypedArrayConstructor,
-    values: ArrayLike<number>,
-    label: string,
-): void {
-    const [min, max] = rangeOf(ctor);
-    if (min === -Infinity) return;
-
-    for (let i = 0; i < values.length; i++) {
-        const v = values[i];
-        if (v < min || v > max) {
-            throw new RangeError(
-                `${label}: value ${v} at index ${i} does not fit ${ctor.name} [${min}, ${max}]`,
-            );
-        }
-    }
-}
 
 export type ColumnSpec = NumColumnSpec<number, TypedArrayConstructor> | StringRefColumnSpec;
 

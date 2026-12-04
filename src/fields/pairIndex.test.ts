@@ -5,6 +5,7 @@ import {
     PairIndexBuilder,
     PairIndexReader,
     pairIndex,
+    RetiredSignatureError,
     StringInterner,
     StringReader,
     u32,
@@ -70,30 +71,15 @@ describe("PairIndexReader", () => {
         expect(reader.findIndex(4, 3)).toBeUndefined();
     });
 
-    it("keeps the earlier key placements readable through their own signatures", () => {
-        for (const layout of [1, 2, 3] as const) {
-            const builder = new PairIndexBuilder(columns, new StringInterner(), undefined, layout);
-            builder.add(4, 7, { value: 100 });
-            builder.add(0xffffffff, 0, { value: 200 });
-            const { lookup, columns: cols } = builder.finalize();
-            const reader = new PairIndexReader(
-                new HashLookupReader(lookup.keysLow, lookup.keysHigh, lookup.values),
-                columns,
-                { value: cols[0] as any },
-                makeStringReader(new StringInterner()),
-                layout,
-            );
-            expect(reader.find(4, 7)).toEqual({ value: 100 });
-            expect(reader.find(0xffffffff, 0)).toEqual({ value: 200 });
-            expect(reader.find(7, 4)).toBeUndefined();
-        }
-
+    it("writes one key placement and names the retired ones instead of misreading them", () => {
         expect(pairIndex(columns).signature()).toBe("pairIndex3:value=Uint32Array:1");
-        expect(fieldFromSignature("pairIndex2:value=Uint32Array:1").signature()).toBe(
-            "pairIndex2:value=Uint32Array:1",
+        expect(fieldFromSignature("pairIndex3:value=Uint32Array:1").signature()).toBe(
+            "pairIndex3:value=Uint32Array:1",
         );
-        expect(fieldFromSignature("pairIndex:value=Uint32Array:1").signature()).toBe(
-            "pairIndex:value=Uint32Array:1",
-        );
+
+        for (const retired of ["pairIndex2:value=Uint32Array:1", "pairIndex:value=Uint32Array:1"]) {
+            expect(() => fieldFromSignature(retired)).toThrow(RetiredSignatureError);
+            expect(() => fieldFromSignature(retired)).toThrow("Open it once with bursztyn-db 1.x");
+        }
     });
 });

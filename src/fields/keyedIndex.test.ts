@@ -5,14 +5,8 @@ import {
     KeyedIndexBuilder,
     KeyedIndexReader,
     StringInterner,
-    StringReader,
     u32,
 } from "../index.ts";
-
-const makeStringReader = (interner: StringInterner): StringReader => {
-    const { offsets, data } = interner.serialize();
-    return new StringReader(offsets, data);
-};
 
 describe("KeyedIndexReader", () => {
     it("returns the bucket for a known key and undefined otherwise", () => {
@@ -24,15 +18,16 @@ describe("KeyedIndexReader", () => {
 
         const reader = new KeyedIndexReader(
             new HashLookupReader(finalised.keysLow, finalised.keysHigh, finalised.values),
-            new BucketArrayReader(
-                finalised.ptr,
-                finalised.data as any,
-                spec,
-                makeStringReader(new StringInterner()),
-            ),
+            new BucketArrayReader(finalised.ptr, finalised.data as any, spec),
         );
 
         expect(Array.from(reader.find("route-1")!)).toEqual([10, 11, 12]);
         expect(reader.find("route-3")).toBeUndefined();
+
+        const { ptr, data } = reader.buckets;
+        const bucket = reader.findIndex("route-2")!;
+        expect(Array.from(data.subarray(ptr[bucket], ptr[bucket + 1]))).toEqual([20]);
+        expect(reader.buckets.bucketLength(reader.findIndex("route-1")!)).toBe(3);
+        expect(reader.findIndex("route-3")).toBeUndefined();
     });
 });

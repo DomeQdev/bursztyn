@@ -16,6 +16,24 @@ export class UnknownSignatureError extends BursztynError {
     }
 }
 
+/**
+ * A signature this library used to read and, as of a major version, no longer
+ * does. Told apart from an unknown one because the fix is the opposite: the
+ * snapshot is too old for this build, not too new.
+ */
+export class RetiredSignatureError extends BursztynError {
+    constructor(
+        public readonly signature: string,
+        public readonly replacedBy: string,
+    ) {
+        super(
+            `Field signature "${signature}" was retired in bursztyn-db 2.0 (now ${replacedBy}), so this build ` +
+                `cannot read or migrate the snapshot. Open it once with bursztyn-db 1.x and write it back — ` +
+                `the project's own migrations move it to ${replacedBy} — or rebuild it from source.`,
+        );
+    }
+}
+
 export type FieldDiff =
     | { kind: "added"; name: string; signature: string }
     | { kind: "removed"; name: string; signature: string }

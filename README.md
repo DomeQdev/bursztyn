@@ -64,7 +64,7 @@ builder.builders.stopLookup.add("R-ONZ", 0);
 builder.builders.stopLat.push(52_232_600);
 builder.builders.stopRoutes.addBucket([10, 17, 33]);
 
-await writeSnapshotFile("stops.brsz", builder.build());
+await writeSnapshotFile("stops.brsz", builder);        // or builder.build() for the bytes
 ```
 
 Read:
@@ -118,6 +118,16 @@ stopEntrances: multiBucketArray({
 `stringRefArray` field to re-check the hit against, so a collision returns `undefined` rather than
 the wrong row. Omit it if your keys are known-unique and you would rather not pay the check.
 
+A key made of two parts does not have to be joined to be hashed. `addPair` and `findPair` hash the
+two strings as if they were one, so a lookup filled once per row never builds the string it is
+keyed on. Over three million rows that took an `add` from 180 ns to 60 on Node and from 110 to 70
+on Bun:
+
+```ts
+builders.tripLookup.addPair(routeSlug, departureTime, row);   // same slot as add(routeSlug + departureTime, row)
+readers.tripLookup.findPair(routeSlug, departureTime);         // same answer as find(routeSlug + departureTime)
+```
+
 ### Coded columns
 
 `codedArray` and `chunkedArray` trade the zero-copy read for size: values are zigzagged (as
@@ -146,26 +156,58 @@ of chunks — fifteen-minute blocks of a day, say — is one contiguous byte ran
 
 ### Reading without allocating
 
-The convenience readers build an object per call; the columns underneath are plain typed arrays and
-cost a single indexed load. On a million-row snapshot the difference is about 15x:
+A bucket is read where it lies: every column is a plain typed array, `ptr` says where each bucket
+starts, and an item costs a single indexed load. There is no per-item accessor that builds a row
+for you — 1.x had one (`get(bucket, item)`), it was about 15x slower than this, and 2.0 dropped it:
 
 ```ts
-departures.get(stop, 1).time;                        // ~200 ns — an object with every column
-departures.time[departures.ptr[stop] + 1];           // ~15 ns — the column, directly
+departures.time[departures.ptr[stop] + 1];           // ~15 ns — the second departure of `stop`
+strings.get(entrances.name[entrances.ptr[stop]]);    // a stringRef column holds ids, as everywhere else
 
 routeStopSeq.find(route, seq)?.arr;                  // ~100 ns — object per hit
 const row = routeStopSeq.findIndex(route, seq);      // ~50 ns — the row index, or undefined
 if (row !== undefined) routeStopSeq.columns.arr[row];
+
+routeStops.find(routeId);                            // ~80 ns — a new typed-array view per hit
+const bucket = routeStops.findIndex(routeId);        // ~55 ns — the bucket, or undefined
+if (bucket !== undefined) {
+    const { ptr, data } = routeStops.buckets;
+    for (let i = ptr[bucket]; i < ptr[bucket + 1]; i++) data[i];
+}
 ```
 
 `multiBucketArray` readers expose each column by name plus `ptr`; `pairIndex` readers expose
-`findIndex` and `columns`. Prefer those inside anything that runs per row.
+`findIndex` and `columns`; `keyedIndex` readers expose `findIndex` and `buckets`. Prefer those
+inside anything that runs per row.
 
 One engine note for the builder side: V8 keeps `push` fast for up to four distinct typed-array
 kinds in one schema and falls off a cliff at the fifth (about 10 ns to 65 ns per push);
 JavaScriptCore degrades gently. If a schema mixes many numeric widths and the build is slow on
 Node, that is why — widening a rarely used `Int8Array` column to one of the kinds already in use
 costs bytes and buys the fast path back.
+
+## Building large snapshots
+
+A builder holds every column until the snapshot is written, so on a large one the question is what
+else is in memory at that moment. Three things keep it down:
+
+```ts
+await writeSnapshotFile("germany.brsz", builder);      // not builder.build()
+```
+
+- **Write the builder, not the bytes.** `build()` returns the whole snapshot as one array, on top of
+  everything the builders still hold. Handed the builder itself, `writeSnapshotFile` finalises one
+  field, writes it and lets go of it before touching the next, and the snapshot is never assembled
+  in memory at all. The file is byte-for-byte the one `build()` would give. On a 614 MB snapshot
+  that took the peak from 1.9 GB to 1.1 GB on Node and from 2.3 GB to 1.5 GB on Bun, and the write
+  itself finished in half the time or less.
+- **`setFrom` / `pushMany` a column you already have.** A bulk append reserves exactly what it
+  needs; a column grown one `push` at a time doubles, and can end up holding close to twice its
+  size.
+- **`addPair` instead of `add(a + b)`** for composite keys, above.
+
+An index built in key order costs nothing extra to finalise: a `sortedU32Index` whose keys arrived
+ascending is written as it stands, without a sort.
 
 ## Reading over a network
 
@@ -525,6 +567,23 @@ Caveats worth knowing: the payload is little-endian and read through native type
 not portable to a big-endian host; the section table is 32-bit, capping a snapshot at 4 GiB; and the
 schema hash is stable across versions of this library but is not a checksum of your data.
 
+## Upgrading from 1.x
+
+2.0 reads every snapshot 1.x wrote with a current schema — the file format and the schema hash are
+unchanged — and drops what only existed for the sake of older ones, or was the slow way to do
+something the library also does fast:
+
+| Gone | Instead |
+| --- | --- |
+| The `pairIndex` / `pairIndex2` key placements, `pairIndexLegacy`, `PairKeyLayout` | `pairIndex()` has written `pairIndex3` since 1.0. A snapshot still holding an older placement throws `RetiredSignatureError`: open it once with 1.x and write it back, or rebuild it. |
+| `bucketArray` / `multiBucketArray` reader `.get(bucket, item)` | The column itself: `reader.time[reader.ptr[bucket] + item]`, or `reader.data[…]` on a `bucketArray`. |
+| `HashLookupBuilder.addRaw`, `HashLookupReader.findRaw`, `TrigramIndexBuilder.addHash`, `splitHash`, `hashStringToBigint` | The hash as two u32 halves: `addSplit(lo, hi, row)` / `findByHashSplit(lo, hi)`, with `hashString` / `hashPair` filling `hashState`. Nothing on a read or write path takes a bigint any more. |
+| `HashLookupReader.setVerifier` | `setKeyMatcher((row, key) => …)`, which compares in place instead of decoding the stored key per hit. |
+| `assertNumericRange` | Every builder checks the range at the `push` that overflows, and names the field. |
+| `BucketArrayReader`'s fourth constructor argument | It no longer resolves strings, so it no longer takes the string table. |
+
+Nothing changes in a schema, a migrations folder or the CLI.
+
 ## API
 
 ```
@@ -547,17 +606,18 @@ builder.build()                                  // → Uint8Array
 builder.buildShared()                            // → SharedArrayBuffer
 
 readSnapshotFile(path, { shared })
-writeSnapshotFile(path, bytes)
+writeSnapshotFile(path, bytes | builder)         // → bytes written; a builder is streamed field by field
 openSnapshotFile(schema, path, { migrate, writeBack, shared, log })
 
 readHeader(source) / inspect(source) / isSnapshot(source)
 layoutFromManifest(manifest) / createReadersFromLayout(layout, header)
 
-hashLookup.find(key)                             // → index | undefined
+hashLookup.find(key) / .findPair(prefix, suffix) // → index | undefined
 keyedIndex.find(key)                             // → column view | undefined
+keyedIndex.findIndex(key) / keyedIndex.buckets   // → bucket | undefined, and the lists it indexes
 pairIndex.find(a, b) / pairIndex.findIndex(a, b) / pairIndex.columns
-bucketArray.slice(i) / .get(i, j) / .range(i) / .bucketLength(i) / .ptr / .data
-multiBucketArray.<column> / .ptr / .get(i, j)
+bucketArray.slice(i) / .range(i) / .bucketLength(i) / .ptr / .data
+multiBucketArray.<column> / .ptr / .range(i) / .bucketLength(i)
 sortedU32Index.find(key)
 trigramIndex.search(query, { limit, dynamicCutoffRatio })  // → [{ idx, score }]
 ```

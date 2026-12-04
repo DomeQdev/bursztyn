@@ -1,5 +1,6 @@
+import type { SnapshotBuilder } from "./builder.ts";
 import { FormatError } from "./errors.ts";
-import { FIXED_HEADER_BYTES } from "./format.ts";
+import { createPrefix, FIXED_HEADER_BYTES, MAX_SNAPSHOT_BYTES, placeSection } from "./format.ts";
 import type { OpenOptions, OpenResult, Schema } from "./schema.ts";
 import type { SchemaShape } from "./types.ts";
 
@@ -27,6 +28,18 @@ const allocate = (size: number, shared: boolean): Uint8Array => {
     return new Uint8Array(buffer.buffer, buffer.byteOffset, size);
 };
 
+// The most one read call is asked for. Node refuses a length of 2 GiB or more
+// outright, so a snapshot past that size could not be read at all — and a
+// snapshot is allowed to be twice that. Below the limit bigger is better: one
+// call for a 300 MB file beat every smaller chunk on both Node and Bun.
+const READ_CHUNK_BYTES = 1 << 30;
+
+// Writes are the other way round. Handing the kernel 64 MB or more in one call
+// took 2.5x as long as the same bytes in pieces of 4 to 16 MB (300 MB: 225-290
+// ms against 85), on both runtimes — and the pieces also beat `writeFile`,
+// narrowly on Node and three times over on Bun.
+const WRITE_CHUNK_BYTES = 8 << 20;
+
 const readInto = async (
     handle: { read: (b: Uint8Array, o: number, l: number, p: number) => Promise<{ bytesRead: number }> },
     bytes: Uint8Array,
@@ -35,7 +48,7 @@ const readInto = async (
 ): Promise<void> => {
     let offset = 0;
     while (offset < size) {
-        const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+        const { bytesRead } = await handle.read(bytes, offset, Math.min(size - offset, READ_CHUNK_BYTES), offset);
         if (bytesRead === 0) break;
         offset += bytesRead;
     }
@@ -100,9 +113,83 @@ export const readSnapshotHeaderFile = async (
     }
 };
 
-export const writeSnapshotFile = async (path: string, bytes: Uint8Array): Promise<void> => {
-    const { writeFile } = await import("node:fs/promises");
-    await writeFile(path, bytes);
+interface WriteHandle {
+    write: (b: Uint8Array, o: number, l: number, p: number) => Promise<{ bytesWritten: number }>;
+}
+
+const writeAt = async (handle: WriteHandle, bytes: Uint8Array, position: number): Promise<void> => {
+    const size = bytes.byteLength;
+    let offset = 0;
+    while (offset < size) {
+        const { bytesWritten } = await handle.write(
+            bytes,
+            offset,
+            Math.min(size - offset, WRITE_CHUNK_BYTES),
+            position + offset,
+        );
+        offset += bytesWritten;
+    }
+};
+
+const PADDING = new Uint8Array(8);
+
+/**
+ * A builder straight to disk, one field at a time: finalise it, write its
+ * sections, let go of it, move on. The header goes in last, once the section
+ * table is known — until then the file starts with zeroes and reads as "not a
+ * snapshot", so an interrupted write cannot be mistaken for a finished one.
+ */
+const writeBuilder = async (handle: WriteHandle, builder: SnapshotBuilder<any>): Promise<number> => {
+    const { compiled } = builder;
+    const prefix = createPrefix(compiled.layout, compiled.hash, builder.version);
+
+    let end = prefix.bytes.byteLength;
+    let sectionId = 0;
+
+    for (const field of builder.emitEach()) {
+        for (const section of field.sections) {
+            const offset = placeSection(prefix.sectionTable, sectionId++, end, section.byteLength);
+            if (offset + section.byteLength > MAX_SNAPSHOT_BYTES) {
+                throw new FormatError(
+                    `Snapshot passes ${offset + section.byteLength} bytes at field "${field.name}"; ` +
+                        `the section table addresses at most 4 GiB.`,
+                );
+            }
+
+            if (offset > end) await writeAt(handle, PADDING.subarray(0, offset - end), end);
+            await writeAt(handle, section, offset);
+            end = offset + section.byteLength;
+        }
+    }
+
+    await writeAt(handle, prefix.bytes, 0);
+    return end;
+};
+
+/**
+ * Write a snapshot, and resolve to its size in bytes.
+ *
+ * Hand it the builder rather than `builder.build()` when the file is all you
+ * want: the bytes are identical, but the snapshot is never assembled in memory
+ * — `build()` needs one contiguous copy of everything on top of what the
+ * builders already hold, and on a snapshot of a gigabyte that copy is the peak.
+ */
+export const writeSnapshotFile = async (
+    path: string,
+    source: Uint8Array | SnapshotBuilder<any>,
+): Promise<number> => {
+    const { open } = await import("node:fs/promises");
+    const handle = await open(path, "w");
+
+    try {
+        if (source instanceof Uint8Array) {
+            await writeAt(handle, source, 0);
+            return source.byteLength;
+        }
+        return await writeBuilder(handle, source);
+    } finally {
+        await handle.close();
+    }
 };
 
 export interface OpenFileOptions extends OpenOptions, ReadFileOptions {

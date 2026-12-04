@@ -14,7 +14,7 @@ describe("BucketArrayReader", () => {
             builder.addBucket(bucket);
         }
         const { ptr, data } = builder.finalize();
-        return new BucketArrayReader(ptr, data as any, spec, makeStringReader(new StringInterner()));
+        return new BucketArrayReader(ptr, data as any, spec);
     };
 
     it("exposes bucket count, ranges and lengths", () => {
@@ -24,13 +24,13 @@ describe("BucketArrayReader", () => {
         expect(reader.bucketLength(2)).toBe(0);
     });
 
-    it("slices a bucket and reads individual items", () => {
+    it("slices a bucket and reads individual items in place", () => {
         const reader = build([
             [10, 20, 30],
             [40, 50],
         ]);
         expect(Array.from(reader.slice(0))).toEqual([10, 20, 30]);
-        expect(reader.get(1, 1)).toBe(50);
+        expect(reader.data[reader.ptr[1] + 1]).toBe(50);
     });
 
     it("resolves interned strings per bucket", () => {
@@ -40,9 +40,10 @@ describe("BucketArrayReader", () => {
         builder.addBucket(["Rondo", "Metro"]);
         builder.addBucket(["Dworzec"]);
         const { ptr, data } = builder.finalize();
-        const reader = new BucketArrayReader(ptr, data as any, spec, makeStringReader(interner));
+        const reader = new BucketArrayReader(ptr, data as any, spec);
+        const strings = makeStringReader(interner);
 
-        expect(reader.get(0, 1)).toBe("Metro");
-        expect(reader.get(1, 0)).toBe("Dworzec");
+        expect(strings.get(reader.data[reader.ptr[0] + 1])).toBe("Metro");
+        expect(Array.from(reader.slice(1), (id) => strings.get(id))).toEqual(["Dworzec"]);
     });
 });

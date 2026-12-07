@@ -93,6 +93,7 @@ the offending value is thrown at the `push` that overflows, not later at `build(
 | `singleStringRef()` | `string` | One string, resolved eagerly. |
 | `stringRefArray()` | `Uint32Array` | A column of string ids — `strings.get(ids[i])`. |
 | `numArray(Ctor)` | that typed array | A plain numeric column. |
+| `enumArray(Enum)` | `EnumCodes<Enum>` — a typed array | A column of a numeric `enum`'s values, renumbered by name in migrations. |
 | `rawBytes()` | `Uint8Array` | Opaque bytes (a serialized spatial index, a bitmap…). |
 | `bucketArray(spec)` | `BucketArrayReader` | A variable-length list per entity, CSR-style. |
 | `multiBucketArray({…})` | columns + `ptr` | Same, with several parallel columns per item. |
@@ -153,6 +154,32 @@ readers.lon.chunk(1);                    // Int32Array [21000140]
 A chunk decodes without the ones before it, and the chunks of a field sit back to back, so a run
 of chunks — fifteen-minute blocks of a day, say — is one contiguous byte range. See
 [Reading over a network](#reading-over-a-network).
+
+### Enum columns
+
+`enumArray` takes a numeric `enum` — or a `{ Name: 0, … } as const` object — and stores the enum's
+own values, so reading one is an indexed load and comparing it is comparing two numbers:
+
+```ts
+enum Mode { Bus, Tram, Metro }
+
+stopMode: enumArray(Mode),
+
+builders.stopMode.push(Mode.Tram);        // a value that is not a member is a RangeError
+readers.stopMode[i] === Mode.Tram;        // the reader is the snapshot's Uint8Array, typed as Mode
+switch (readers.stopMode[i]) { … }        // exhaustive over Mode
+```
+
+The member names go into the signature (`enum:Bus=0,Tram=1,Metro=2`), so a change to the enum is a
+change to the schema, and a migration moves the values by name — see
+[Enum migrations](#enum-migrations). That is the difference from a `numArray(Uint8Array)` of the same
+numbers: there, inserting `Trolleybus` before `Tram` shifts every later value without changing the
+layout, and old snapshots keep loading with the wrong modes.
+
+The column is a `Uint8Array` while every value fits a byte, then `Uint16Array`, then `Uint32Array`.
+Values must be non-negative integers, one name per value. String enums are refused — the column
+stores numbers. A `const enum` has no object at run time, so use a plain `enum`; Node's type stripping
+does not accept `enum` either, which is what the `as const` form is for.
 
 ### Reading without allocating
 
@@ -439,6 +466,37 @@ whole point — migrating a large snapshot costs roughly what copying it costs.
 String ids survive too. The old string table is rehydrated as the base of the new one, so ids stay
 stable and every carried `stringRefArray` keeps resolving. Add new strings in `up()` and they append.
 
+### Enum migrations
+
+An `enumArray` whose members changed needs no code. The generated step defines the new member list,
+and at migrate time old values are matched to new ones by member name:
+
+| Change to the enum | What happens |
+| --- | --- |
+| A member appended, every old value unchanged | The bytes are carried as they are. |
+| A member inserted, or values renumbered | Each value is mapped by name in one pass over the column. |
+| A value past 255 (or 65535) | The column widens, and is mapped the same way. |
+| A member removed or renamed | You say where its rows go, in `remaps`. |
+
+```ts
+// amber/0002_change_stop_mode.ts — as generated
+remaps: {
+    // Tram (2): Tramway took its value — a rename?
+    stopMode: { Tram: "", Metro: "" },
+},
+pending: ["stopMode"],
+
+// filled in
+remaps: {
+    stopMode: { Tram: "Tramway", Metro: null },
+},
+```
+
+A target is a member of the new enum, and is type-checked against the one the step defines. `null`
+says no snapshot should hold that member: a row that does fails the migration, naming the row. A
+placeholder left at `""` once `pending` is cleared is refused at import. To compute the column
+yourself instead, list the field in `rebuilds` and fill it in `up()`.
+
 ### The migration spec
 
 The CLI fills these in; you mostly only ever edit `up`.
@@ -450,6 +508,7 @@ The CLI fills these in; you mostly only ever edit `up`.
 | `renames` | `{ oldName: "newName" }` — carried raw, no rebuild. |
 | `drops` | Fields intentionally removed, or intentionally left empty. |
 | `rebuilds` | Type unchanged but contents must be recomputed; opts the field out of auto-carry. |
+| `remaps` | `{ field: { OldMember: "NewMember" \| null } }` — where a removed enum member's rows go. |
 | `pending` | Names still holding a `todo()` placeholder. Non-empty means the app will not start. |
 | `up(ctx)` | Fills anything `defines` / `rebuilds` introduced. May be async. |
 
@@ -514,6 +573,7 @@ const { report } = await schema.migrate(bytes);
 report.migrated;                  // false if the snapshot was already current
 report.steps[0].carried;          // ["stopId", "stopName", "stopRoutes", …]
 report.steps[0].rebuilt;          // ["stopLat"]
+report.steps[0].remapped;         // ["stopMode"] — enum values renumbered by name
 report.steps[0].added;            // ["stopBearing"]
 report.steps[0].bytesBefore;      // and bytesAfter
 ```
@@ -619,6 +679,7 @@ pairIndex.find(a, b) / pairIndex.findIndex(a, b) / pairIndex.columns
 bucketArray.slice(i) / .range(i) / .bucketLength(i) / .ptr / .data
 multiBucketArray.<column> / .ptr / .range(i) / .bucketLength(i)
 sortedU32Index.find(key)
+enumArray(Enum).nameOf(value)                    // → member name, for logs
 trigramIndex.search(query, { limit, dynamicCutoffRatio })  // → [{ idx, score }]
 ```
 

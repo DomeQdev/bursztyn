@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { diffManifest } from "../format.ts";
-import { planGeneration, renameCandidates, type SchemaChange } from "../generate.ts";
+import { fieldsNeedingData, planGeneration, renameCandidates, type SchemaChange } from "../generate.ts";
 import { snapshotManifest } from "../journal.ts";
 import { fixCommand, lastSnapshot, load, loadTargets, readJournal, type Loaded } from "./load.ts";
 import {
@@ -116,17 +116,26 @@ const generateOne = async (
     for (const line of describeChangeLines(result.change!)) write(line);
     write("");
 
-    const pending = result.change!.added.length + result.change!.changed.length;
+    const pending = fieldsNeedingData(result.change!).length;
     if (pending === 0) {
-        write(`  ${green("Nothing to fill in")} — every field is carried over untouched.`);
+        write(
+            result.change!.changed.length > 0
+                ? `  ${green("Nothing to fill in")} — enum values are renumbered by member name, everything else is carried.`
+                : `  ${green("Nothing to fill in")} — every field is carried over untouched.`,
+        );
         return 0;
     }
 
     write(
         `  ${yellow(`⚠ ${pending} field${pending === 1 ? "" : "s"} need${pending === 1 ? "s" : ""} data.`)}`,
     );
+    const source = result.files[0].content;
+    const parts = [
+        ...(source.includes("todo(") ? [bold("up()")] : []),
+        ...(source.includes("remaps:") ? [bold("remaps")] : []),
+    ];
     write(
-        `  Open ${bold(result.files[0].path)}, fill in ${bold("up()")}, then delete the names from ${bold("pending")}.`,
+        `  Open ${bold(result.files[0].path)}, fill in ${parts.join(" and ")}, then delete the names from ${bold("pending")}.`,
     );
     write("");
     write(`  ${dim("Until then the app refuses to start.")}`);

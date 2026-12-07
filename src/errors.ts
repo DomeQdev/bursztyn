@@ -99,11 +99,14 @@ export class CarryConflictError extends BursztynError {
     constructor(
         public readonly field: string,
         public readonly step: string,
+        how: "carried" | "remapped" = "carried",
     ) {
         super(
-            `Migration ${step} wrote to "${field}", but that field was auto-carried unchanged from the ` +
-                `previous snapshot, so those writes would be discarded. ` +
-                `List it in \`rebuilds\` to take it over.`,
+            `Migration ${step} wrote to "${field}", but that field was ` +
+                (how === "carried"
+                    ? "auto-carried unchanged from the previous snapshot"
+                    : "renumbered by enum member name from the previous snapshot") +
+                `, so those writes would be discarded. List it in \`rebuilds\` to take it over.`,
         );
     }
 }

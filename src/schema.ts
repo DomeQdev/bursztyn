@@ -21,6 +21,7 @@ import { compileSchema, type CompiledSchema, type FieldLayout } from "./layout.t
 import {
     migrateSnapshot,
     resolveChain,
+    type FieldDefinitions,
     type MigrateOptions,
     type Migration,
     type MigrationReport,
@@ -211,8 +212,13 @@ export class Schema<S extends SchemaShape> implements MigrationTarget<S> {
 export const defineSchema = <S extends SchemaShape>(definition: SchemaDefinition<S>): Schema<S> =>
     new Schema(definition);
 
-export function migration<S extends SchemaShape>(spec: Migration<S>): Migration<S>;
-export function migration<S extends SchemaShape>(spec: MigrationStep<S>): MigrationStep<S>;
+// `D` is inferred from `defines`, which is what types the targets in `remaps`.
+export function migration<S extends SchemaShape, D extends FieldDefinitions = FieldDefinitions>(
+    spec: Migration<S, D>,
+): Migration<S, D>;
+export function migration<S extends SchemaShape, D extends FieldDefinitions = FieldDefinitions>(
+    spec: MigrationStep<S, D>,
+): MigrationStep<S, D>;
 export function migration(spec: unknown): unknown {
     return spec;
 }

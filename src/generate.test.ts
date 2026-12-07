@@ -1,10 +1,16 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
     bucketArray,
     defineMigrations,
     defineSchema,
     diffManifest,
     emptyJournal,
+    enumArray,
+    fieldsNeedingData,
     hashLookup,
     i32Pair,
     multiBucketArray,
@@ -96,6 +102,8 @@ describe("renderField", () => {
             ["coded:Int32Array", "codedArray(Int32Array)"],
             ["coded:Uint16Array:delta", "codedArray(Uint16Array, { delta: true })"],
             ["chunked:Int32Array:delta", "chunkedArray(Int32Array, { delta: true })"],
+            ["enum:Bus=0,Tram=1", "enumArray({ Bus: 0, Tram: 1 })"],
+            ["enum:Night-bus=0,Tram=300", 'enumArray({ "Night-bus": 0, Tram: 300 })'],
         ];
 
         for (const [signature, expected] of cases) {
@@ -443,5 +451,106 @@ describe("managed schema enforcement", () => {
         expect(report.steps[0].from).toBe(0);
         expect(report.steps[0].to).toBe(1);
         expect(Array.from(readers.stopBearing)).toEqual([180]);
+    });
+});
+
+describe("enum changes", () => {
+    const withMode = (members: Record<string, number>) => ({ ...baseFields, stopMode: enumArray(members) });
+
+    const generateFrom = (before: any, after: any, importFrom = "bursztyn-db") => {
+        const { snapshot, journal } = initial(before);
+        return planGeneration({
+            compiled: defineSchema({ fields: after }).compiled,
+            journal,
+            previous: snapshot,
+            out: "./amber",
+            importFrom,
+            timestamp: TIMESTAMP,
+        });
+    };
+
+    const V1 = { Bus: 0, Tram: 1, Metro: 2 };
+
+    it("needs nothing filled in when every member keeps its name", () => {
+        const result = generateFrom(withMode(V1), withMode({ Bus: 0, Trolleybus: 1, Tram: 2, Metro: 3 }));
+        const source = migrationSource(result);
+
+        expect(fieldsNeedingData(result.change!)).toEqual([]);
+        expect(source).toContain("stopMode: enumArray({ Bus: 0, Trolleybus: 1, Tram: 2, Metro: 3 })");
+        expect(source).toContain("Enum values renumbered by member name: stopMode");
+        expect(source).not.toContain("pending");
+        expect(source).not.toContain("todo");
+        expect(source).not.toContain("remaps");
+    });
+
+    it("asks where a vanished member goes, and spots a likely rename", () => {
+        const result = generateFrom(withMode(V1), withMode({ Bus: 0, Tramway: 1 }));
+        const source = migrationSource(result);
+
+        expect(fieldsNeedingData(result.change!)).toEqual(["stopMode"]);
+        expect(source).toContain('stopMode: { Tram: "", Metro: "" },');
+        expect(source).toContain("// Tram (1): Tramway took its value — a rename?");
+        expect(source).toContain('pending: ["stopMode"]');
+        expect(source).toContain("Fill in `remaps`, then delete the names from `pending`.");
+        expect(source).not.toContain("up(");
+    });
+
+    it("still asks for up() when an enum replaces a plain number column", () => {
+        const before = { ...baseFields, stopMode: numArray(Uint8Array) };
+        const source = migrationSource(generateFrom(before, withMode(V1)));
+
+        expect(source).toContain('pending: ["stopMode"]');
+        expect(source).toContain('previous.get<Uint8Array>("stopMode")');
+        expect(source).toContain('todo("stopMode")');
+    });
+
+    it("writes a migration that actually renumbers old snapshots", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "bursztyn-enum-"));
+        try {
+            const index = pathToFileURL(join(import.meta.dir, "index.ts")).href;
+            const before = withMode(V1);
+            const after = withMode({ Bus: 0, Trolleybus: 1, LightRail: 2, Metro: 3 });
+            const result = generateFrom(before, after, index);
+
+            // What a person does with the generated file: place the vanished member, clear pending.
+            const filled = migrationSource(result)
+                .replace('Tram: ""', 'Tram: "LightRail"')
+                .replace(/\s*pending: \[[^\]]*\],/, "");
+            const file = join(dir, "0001_step.ts");
+            await writeFile(file, filled);
+            const step = (await import(pathToFileURL(file).href)).default;
+
+            const compiled = defineSchema({ fields: after }).compiled;
+            const schema = defineSchema({
+                fields: after,
+                migrations: defineMigrations({
+                    hash: compiled.hash.toString(),
+                    fields: compiled.layout.map((e) => [e.name, e.signature, e.sectionCount] as [string, string, number]),
+                    entries: [step],
+                }),
+            });
+
+            const legacy = defineSchema({ fields: before }).builder();
+            legacy.builders.stopId.pushString("a");
+            legacy.builders.stopName.pushString("A");
+            legacy.builders.stopLat.push(1);
+            legacy.builders.stopRoutes.addBucket([]);
+            legacy.builders.stopMode.pushMany([2, 1, 0] as any);
+
+            const { readers, report } = await schema.open(legacy.build(), { migrate: true });
+            expect(report.steps[0].remapped).toEqual(["stopMode"]);
+            expect(Array.from(readers.stopMode as unknown as Uint8Array)).toEqual([3, 2, 0]);
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it("refuses at import a remap left as a placeholder once pending is cleared", () => {
+        const entry = { id: "0001_change_stop_mode", defines: { stopMode: enumArray({ Bus: 0 }) }, remaps: { stopMode: { Tram: "" } } };
+
+        expect(() => defineMigrations({ hash: "0", entries: [{ ...entry, pending: ["stopMode"] }] })).not.toThrow();
+        expect(() => defineMigrations({ hash: "0", entries: [entry as any] })).toThrow(
+            /remaps\.stopMode\.Tram is "", which is not a member of the enum it defines \(Bus\)/,
+        );
     });
 });

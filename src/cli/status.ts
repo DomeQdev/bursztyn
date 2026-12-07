@@ -43,7 +43,9 @@ const statusOne = async ({ target, schema }: Loaded): Promise<boolean> => {
             for (const field of entry.pending) write(`    ${yellow("-")} ${field}`);
         }
         write("");
-        write(`  Fill in ${bold("up()")}, then delete those names from ${bold("pending")}.`);
+        write(
+            `  Fill in ${bold("up()")} (or ${bold("remaps")}, for an enum), then delete those names from ${bold("pending")}.`,
+        );
         return false;
     }
 

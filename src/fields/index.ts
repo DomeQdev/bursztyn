@@ -33,3 +33,13 @@ export {
     type IntegerArrayConstructor,
 } from "./coded.ts";
 export { pairIndex, PairIndexBuilder, PairIndexReader } from "./pairIndex.ts";
+export {
+    enumArray,
+    EnumArrayBuilder,
+    EnumArrayField,
+    type EnumCodes,
+    type EnumMembers,
+    type EnumName,
+    type EnumSource,
+    type EnumValue,
+} from "./enum.ts";

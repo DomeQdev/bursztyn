@@ -16,6 +16,7 @@ import {
     trigramIndex,
 } from "./fields/index.ts";
 import { stringTable } from "./strings.ts";
+import { enumFromSignature } from "./fields/enum.ts";
 import type { IntegerArrayConstructor } from "./fields/coded.ts";
 import type { Field, TypedArrayConstructor } from "./types.ts";
 
@@ -96,6 +97,16 @@ export const fieldFromSignature = (signature: string): Field<any, any> => {
         case "chunked": {
             const { ctor, options } = codedFromTag(rest, signature);
             return chunkedArray(ctor, options);
+        }
+        case "enum": {
+            let field: Field<any, any> | null = null;
+            try {
+                field = enumFromSignature(signature);
+            } catch {
+                // A malformed member list is as unreadable as an unknown kind.
+            }
+            if (!field) throw new UnknownSignatureError(signature);
+            return field;
         }
         case "hashLookup":
             return hashLookup(rest.length > 0 ? { verifyVia: rest } : undefined);

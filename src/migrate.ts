@@ -13,6 +13,7 @@ import {
     toBytes,
     type SnapshotHeader,
 } from "./format.ts";
+import { EnumArrayField, parseEnumSignature, type EnumArrayBuilder } from "./fields/enum.ts";
 import { compileSchema, type CompiledSchema, type FieldLayout } from "./layout.ts";
 import { fieldFromSignature } from "./registry.ts";
 import { StringInterner, STRING_TABLE_SIGNATURE, type StringReader } from "./strings.ts";
@@ -38,19 +39,36 @@ export interface MigrationContext<S extends SchemaShape> {
 
 export type FieldDefinitions = string[] | Record<string, Field<any, any>>;
 
-export interface MigrationStep<S extends SchemaShape = SchemaShape> {
+/**
+ * Where the rows of an enum member go when the member is gone: old name -> new
+ * name, or null to fail on any snapshot that still holds one. Keys are the old
+ * names, which only the old snapshot knows; targets are checked against the
+ * enum this step defines.
+ */
+export type EnumRemaps<D = FieldDefinitions> = D extends Record<string, Field<any, any>>
+    ? {
+          [K in keyof D as D[K] extends EnumArrayField<any, any> ? K : never]?: Record<
+              string,
+              (D[K] extends EnumArrayField<any, infer N> ? N : never) | null
+          >;
+      }
+    : Record<string, Record<string, string | null>>;
+
+export interface MigrationStep<S extends SchemaShape = SchemaShape, D extends FieldDefinitions = FieldDefinitions> {
     id: string;
     description?: string;
-    defines?: FieldDefinitions;
+    defines?: D;
     renames?: Record<string, string>;
     drops?: string[];
     rebuilds?: string[];
+    /** Enum members that are gone, per field: where their rows go. */
+    remaps?: EnumRemaps<D>;
     pending?: string[];
     up?(ctx: MigrationContext<S>): void | Promise<void>;
 }
 
-export interface Migration<S extends SchemaShape = SchemaShape>
-    extends Omit<MigrationStep<S>, "id"> {
+export interface Migration<S extends SchemaShape = SchemaShape, D extends FieldDefinitions = FieldDefinitions>
+    extends Omit<MigrationStep<S, D>, "id"> {
     id?: string;
     from: number;
     to: number;
@@ -62,6 +80,8 @@ export interface MigrationStepReport {
     description?: string;
     carried: string[];
     rebuilt: string[];
+    /** Enum fields whose values were renumbered by member name. */
+    remapped: string[];
     added: string[];
     dropped: string[];
     renamed: { from: string; to: string }[];
@@ -302,6 +322,120 @@ const builderWasWritten = (layout: FieldLayout, builder: unknown): boolean => {
     return false;
 };
 
+type EnumRemapPlan = {
+    /** Old value -> new value, or null where the step says rows must not exist. */
+    lookup(value: number): number | null | undefined;
+    ctor: EnumArrayField["ctor"];
+    /** Same values at the same width: the bytes can be carried as they are. */
+    identity: boolean;
+    nameOf: Map<number, string>;
+};
+
+// How an enum field's values move from the old member list to the new one:
+// by name, with `remaps` saying where the rows of a vanished member go.
+const planEnumRemap = (
+    step: string,
+    name: string,
+    before: string,
+    after: string,
+    remap: Record<string, string | null> | undefined,
+): EnumRemapPlan => {
+    const oldMembers = parseEnumSignature(before)!;
+    const target = new EnumArrayField(parseEnumSignature(after)!);
+    const newValue = new Map(target.members.map(([member, value]) => [member, value]));
+    const oldNames = new Set(oldMembers.map(([member]) => member));
+    const problems: string[] = [];
+
+    for (const [from, to] of Object.entries(remap ?? {})) {
+        if (!oldNames.has(from)) {
+            problems.push(
+                `  remaps.${name} names "${from}", which the previous enum does not have ` +
+                    `(${[...oldNames].join(", ")}) — fix or remove the key.`,
+            );
+        } else if (to !== null && !newValue.has(to)) {
+            problems.push(
+                `  remaps.${name}.${from} is ${JSON.stringify(to)}, which is not a member of the new enum ` +
+                    `(${[...newValue.keys()].join(", ")}) — name one, or use null.`,
+            );
+        }
+    }
+
+    const mapping = new Map<number, number | null>();
+    let identity = target.ctor === new EnumArrayField(oldMembers).ctor;
+
+    for (const [member, value] of oldMembers) {
+        const to = remap && member in remap ? remap[member] : member;
+        if (to === null) {
+            mapping.set(value, null);
+            identity = false;
+            continue;
+        }
+        const mapped = newValue.get(to);
+        if (mapped === undefined) {
+            // An invalid target in `remaps` was reported above already.
+            if (!(remap && member in remap)) {
+                problems.push(
+                    `  "${name}" no longer has ${member} (${value}). Say where its rows go: ` +
+                        `remaps: { ${name}: { ${member}: "<member>" } } — or null to fail on any snapshot that holds one.`,
+                );
+            }
+            continue;
+        }
+        mapping.set(value, mapped);
+        if (mapped !== value) identity = false;
+    }
+
+    if (problems.length > 0) {
+        throw new BursztynError(`Migration ${step} cannot renumber enum "${name}":\n${problems.join("\n")}`);
+    }
+
+    const maxOld = oldMembers.reduce((max, [, value]) => Math.max(max, value), 0);
+    let lookup: EnumRemapPlan["lookup"];
+    if (maxOld < 0x1_0000) {
+        // -1: not a member at all; -2: a member whose rows must not exist.
+        const table = new Float64Array(maxOld + 1).fill(-1);
+        for (const [from, to] of mapping) table[from] = to === null ? -2 : to;
+        lookup = (value) => {
+            const to = value < table.length ? table[value] : -1;
+            return to === -1 ? undefined : to === -2 ? null : to;
+        };
+    } else {
+        lookup = (value) => mapping.get(value);
+    }
+
+    return {
+        lookup,
+        ctor: target.ctor,
+        identity,
+        nameOf: new Map(oldMembers.map(([member, value]) => [value, member])),
+    };
+};
+
+const applyEnumRemap = (
+    step: string,
+    name: string,
+    plan: EnumRemapPlan,
+    values: ArrayLike<number>,
+    builder: EnumArrayBuilder,
+) => {
+    const out = new plan.ctor(values.length);
+    for (let i = 0; i < values.length; i++) {
+        const mapped = plan.lookup(values[i]);
+        if (mapped == null) {
+            const member = plan.nameOf.get(values[i]);
+            throw new BursztynError(
+                member === undefined
+                    ? `Migration ${step}: "${name}" row ${i} holds ${values[i]}, which is not a member of its enum. ` +
+                          `The snapshot is damaged — rebuild it.`
+                    : `Migration ${step}: "${name}" row ${i} holds ${member}, which remaps.${name} sends to null. ` +
+                          `Map ${member} to a member instead, or rebuild the snapshot.`,
+            );
+        }
+        out[i] = mapped;
+    }
+    builder.adopt(out);
+};
+
 const runStep = async <S extends SchemaShape>(
     migration: Migration<S>,
     target: MigrationTarget<S>,
@@ -340,6 +474,7 @@ const runStep = async <S extends SchemaShape>(
         description: migration.description,
         carried: [],
         rebuilt: [],
+        remapped: [],
         added: [],
         dropped: [...drops],
         renamed: Object.entries(renames).map(([from, to]) => ({ from, to })),
@@ -348,6 +483,8 @@ const runStep = async <S extends SchemaShape>(
     };
 
     const sourceNameOf = new Map<string, string>();
+    const remaps = (migration.remaps ?? {}) as Record<string, Record<string, string | null>>;
+    const enumPlans = new Map<string, EnumRemapPlan>();
 
     for (const entry of compiled.layout) {
         if (entry.signature === STRING_TABLE_SIGNATURE) continue;
@@ -365,8 +502,38 @@ const runStep = async <S extends SchemaShape>(
         if (remapSignature(source.signature, renames) === entry.signature && !rebuilds.has(entry.name)) {
             builder.carry(entry.name, sectionsOf(header, source));
             report.carried.push(entry.name);
+        } else if (
+            !rebuilds.has(entry.name) &&
+            parseEnumSignature(source.signature) &&
+            parseEnumSignature(entry.signature)
+        ) {
+            const plan = planEnumRemap(
+                stepName(migration),
+                entry.name,
+                source.signature,
+                entry.signature,
+                remaps[entry.name],
+            );
+            if (plan.identity) {
+                builder.carry(entry.name, sectionsOf(header, source));
+                report.carried.push(entry.name);
+            } else {
+                enumPlans.set(entry.name, plan);
+                report.remapped.push(entry.name);
+            }
         } else {
             report.rebuilt.push(entry.name);
+        }
+    }
+
+    const renumbered = new Set([...enumPlans.keys(), ...report.carried]);
+    for (const name of Object.keys(remaps)) {
+        if (!renumbered.has(name)) {
+            throw new BursztynError(
+                `Migration ${stepName(migration)} has remaps.${name}, but "${name}" is not an enum whose ` +
+                    `members change in this step${rebuilds.has(name) ? " (it is in `rebuilds`, so up() fills it)" : ""}. ` +
+                    `Remove the entry.`,
+            );
         }
     }
 
@@ -402,6 +569,14 @@ const runStep = async <S extends SchemaShape>(
         if (builderWasWritten(compiled.layoutByName[name], (builder.builders as any)[name])) {
             throw new CarryConflictError(name, stepName(migration));
         }
+    }
+
+    for (const [name, plan] of enumPlans) {
+        const fieldBuilder = (builder.builders as any)[name] as EnumArrayBuilder;
+        if (builderWasWritten(compiled.layoutByName[name], fieldBuilder)) {
+            throw new CarryConflictError(name, stepName(migration), "remapped");
+        }
+        applyEnumRemap(stepName(migration), name, plan, readers[sourceNameOf.get(name)!] as ArrayLike<number>, fieldBuilder);
     }
 
     const emitted = builder.emit();

@@ -12,6 +12,10 @@ import {
 } from "./journal.ts";
 import type { CompiledSchema } from "./layout.ts";
 import type { FieldDiff } from "./errors.ts";
+import { EnumArrayField, parseEnumSignature } from "./fields/enum.ts";
+
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const objectKey = (name: string) => (IDENTIFIER.test(name) ? name : JSON.stringify(name));
 
 const COLUMN_ALIASES: Record<string, string> = {
     "Uint8Array:1": "u8()",
@@ -86,12 +90,20 @@ export const renderField = (signature: string, imports: Set<string>): string => 
         case "pairIndex3":
             imports.add("pairIndex");
             return `pairIndex(${renderColumns(rest, imports)})`;
-        // Anything without a constructor of its own — a field type registered
-        // after this was written — still round-trips through its signature.
-        default:
-            imports.add("fieldFromSignature");
-            return `fieldFromSignature("${signature}")`;
+        case "enum": {
+            // The members as they are at this version, written out: the
+            // project's own enum moves on, and this step must not move with it.
+            const members = parseEnumSignature(signature);
+            if (!members) break;
+            imports.add("enumArray");
+            return `enumArray({ ${members.map(([name, value]) => `${objectKey(name)}: ${value}`).join(", ")} })`;
+        }
     }
+
+    // Anything without a constructor of its own — a field type registered
+    // after this was written — still round-trips through its signature.
+    imports.add("fieldFromSignature");
+    return `fieldFromSignature("${signature}")`;
 };
 
 const READER_TYPES: Record<string, string> = {
@@ -101,6 +113,8 @@ const READER_TYPES: Record<string, string> = {
 const readerType = (signature: string): string | undefined => {
     if (signature.startsWith("num:")) return signature.slice(4);
     if (signature.startsWith("coded:")) return signature.split(":")[1];
+    const members = parseEnumSignature(signature);
+    if (members) return new EnumArrayField(members).ctor.name;
     return READER_TYPES[signature];
 };
 
@@ -189,6 +203,47 @@ export const renameCandidates = (
     return candidates;
 };
 
+export interface EnumChange {
+    name: string;
+    /** Old members with no member of the same name in the new enum. */
+    vanished: { name: string; value: number }[];
+    /** New members, by value — a vanished member's value taken by one of these is likely a rename. */
+    appeared: Map<number, string>;
+}
+
+/** An enum field whose member list changed. Null for any other change. */
+export const enumChange = (name: string, before: string, after: string): EnumChange | null => {
+    const oldMembers = parseEnumSignature(before);
+    const newMembers = parseEnumSignature(after);
+    if (!oldMembers || !newMembers) return null;
+
+    const newNames = new Set(newMembers.map(([member]) => member));
+    const oldNames = new Set(oldMembers.map(([member]) => member));
+    return {
+        name,
+        vanished: oldMembers
+            .filter(([member]) => !newNames.has(member))
+            .map(([member, value]) => ({ name: member, value })),
+        appeared: new Map(
+            newMembers.filter(([member]) => !oldNames.has(member)).map(([member, value]) => [value, member]),
+        ),
+    };
+};
+
+/**
+ * The fields a generated migration leaves for a person to fill — everything
+ * added or changed, except an enum whose members can all be matched by name.
+ */
+export const fieldsNeedingData = (change: SchemaChange): string[] => [
+    ...change.added.map((field) => field.name),
+    ...change.changed
+        .filter((field) => {
+            const renumber = enumChange(field.name, field.before, field.after);
+            return !renumber || renumber.vanished.length > 0;
+        })
+        .map((field) => field.name),
+];
+
 const renderMigrationFile = (
     id: string,
     change: SchemaChange,
@@ -222,12 +277,41 @@ const renderMigrationFile = (
         lines.push(`    drops: [${change.removed.map((field) => `"${field.name}"`).join(", ")}],`);
     }
 
-    if (definitions.length > 0) {
+    const enums = change.changed
+        .map((field) => enumChange(field.name, field.before, field.after))
+        .filter((entry): entry is EnumChange => entry !== null);
+    const remapped = enums.filter((entry) => entry.vanished.length > 0);
+    const needed = new Set(fieldsNeedingData(change));
+    const filledInUp = definitions.filter(
+        (field) => needed.has(field.name) && !remapped.some((entry) => entry.name === field.name),
+    );
+
+    if (remapped.length > 0) {
+        lines.push("    // Members that are gone: name the member each one's rows become, or null to fail");
+        lines.push("    // on any snapshot that still holds one.");
+        lines.push("    remaps: {");
+        for (const entry of remapped) {
+            const pairs = entry.vanished.map((member) => `${objectKey(member.name)}: ""`);
+            for (const member of entry.vanished) {
+                const successor = entry.appeared.get(member.value);
+                if (successor) {
+                    lines.push(`        // ${member.name} (${member.value}): ${successor} took its value — a rename?`);
+                }
+            }
+            lines.push(`        ${entry.name}: { ${pairs.join(", ")} },`);
+        }
+        lines.push("    },");
+    }
+
+    if (needed.size > 0) {
+        lines.push(`    pending: [${[...needed].map((name) => `"${name}"`).join(", ")}],`);
+    }
+
+    if (filledInUp.length > 0) {
         imports.add("todo");
-        lines.push(`    pending: [${definitions.map((field) => `"${field.name}"`).join(", ")}],`);
         lines.push("    up({ previous, builders }) {");
 
-        for (const field of definitions) {
+        for (const field of filledInUp) {
             const changed = change.changed.find((entry) => entry.name === field.name);
             lines.push(
                 changed
@@ -250,14 +334,28 @@ const renderMigrationFile = (
         lines.push("    },");
     }
 
+    const renumbered = enums.filter((entry) => entry.vanished.length === 0).map((entry) => entry.name);
+    const carried = previous
+        .map((entry) => entry.name)
+        .filter((name) => !definitions.some((field) => field.name === name));
+    const todo =
+        filledInUp.length > 0 && remapped.length > 0
+            ? "Fill in up() and `remaps`"
+            : remapped.length > 0
+              ? "Fill in `remaps`"
+              : "Fill in up()";
+
     const header =
-        definitions.length > 0
-            ? `// Generated by bursztyn. Fill in up(), then delete the names from \`pending\`.\n` +
-              `// Carried over untouched: ${previous
-                  .map((entry) => entry.name)
-                  .filter((name) => !definitions.some((field) => field.name === name))
-                  .join(", ")}\n`
-            : "// Generated by bursztyn. Nothing to fill in — every field is carried over.\n";
+        (needed.size > 0
+            ? `// Generated by bursztyn. ${todo}, then delete the names from \`pending\`.\n` +
+              `// Carried over untouched: ${carried.join(", ")}\n`
+            : definitions.length > 0
+              ? `// Generated by bursztyn. Nothing to fill in.\n` +
+                `// Carried over untouched: ${carried.join(", ")}\n`
+              : "// Generated by bursztyn. Nothing to fill in — every field is carried over.\n") +
+        (renumbered.length > 0
+            ? `// Enum values renumbered by member name: ${renumbered.join(", ")}\n`
+            : "");
 
     return (
         `import { ${[...imports].sort().join(", ")} } from "${importFrom}";\n\n` +

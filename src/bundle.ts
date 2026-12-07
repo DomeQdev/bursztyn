@@ -1,6 +1,7 @@
 import { BursztynError, formatDiff, type FieldDiff } from "./errors.ts";
 import type { ManifestEntry } from "./format.ts";
 import type { Migration, MigrationStep } from "./migrate.ts";
+import { EnumArrayField } from "./fields/enum.ts";
 import type { SchemaShape } from "./types.ts";
 
 export const enforcement = { enabled: true };
@@ -38,6 +39,8 @@ export const defineMigrations = <S extends SchemaShape = SchemaShape>(
         }
     }
 
+    for (const entry of input.entries) checkRemaps(entry);
+
     return {
         kind: "bursztyn.bundle",
         name: input.name,
@@ -53,6 +56,31 @@ export const defineMigrations = <S extends SchemaShape = SchemaShape>(
             .filter((entry) => (entry.pending?.length ?? 0) > 0)
             .map((entry) => ({ id: entry.id, pending: entry.pending! })),
     };
+};
+
+// A placeholder left in `remaps` would otherwise surface only when an old
+// snapshot is migrated; once the field is out of `pending`, refuse at import.
+const checkRemaps = (entry: MigrationStep<any>) => {
+    const remaps = (entry.remaps ?? {}) as Record<string, Record<string, string | null>>;
+    const pending = new Set(entry.pending ?? []);
+    const defines = Array.isArray(entry.defines) ? {} : (entry.defines ?? {});
+
+    for (const [name, mapping] of Object.entries(remaps)) {
+        if (pending.has(name)) continue;
+        const field = (defines as Record<string, unknown>)[name];
+        if (!(field instanceof EnumArrayField)) continue;
+
+        const members = new Set(field.members.map(([member]) => member));
+        for (const [from, to] of Object.entries(mapping)) {
+            if (to !== null && !members.has(to)) {
+                throw new BursztynError(
+                    `Migration ${entry.id}: remaps.${name}.${from} is ${JSON.stringify(to)}, which is not a ` +
+                        `member of the enum it defines (${[...members].join(", ")}). Name one, or use null to ` +
+                        `fail on any snapshot that still holds ${from}.`,
+                );
+            }
+        }
+    }
 };
 
 export const isBundle = (value: unknown): value is MigrationBundle =>
@@ -97,7 +125,7 @@ export class UnfinishedMigrationError extends BursztynError {
         super(
             `Unfinished migrations${schemaName ? ` in "${schemaName}"` : ""} — ` +
                 `these fields are still placeholders:\n\n${body}\n\n` +
-                `  Fill in up(), then delete those names from \`pending\`.\n`,
+                `  Fill in up() (and \`remaps\`, for an enum), then delete those names from \`pending\`.\n`,
         );
     }
 }

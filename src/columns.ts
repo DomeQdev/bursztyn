@@ -1,6 +1,8 @@
 import { NumberBuffer, U32Buffer } from "./growable.ts";
-import type { AnyTypedArray, ReaderContext, TypedArrayConstructor } from "./types.ts";
+import type { AnyTypedArray, NamedSection, ReaderContext, TypedArrayConstructor } from "./types.ts";
 import type { StringInterner, StringReader } from "./strings.ts";
+import type { EnumCodes, EnumColumnSpec } from "./fields/enum.ts";
+import type { FlagCodes, FlagsColumnSpec } from "./fields/flags.ts";
 
 export type ColumnSpec = NumColumnSpec<number, TypedArrayConstructor> | StringRefColumnSpec;
 
@@ -12,7 +14,35 @@ export interface NumColumnSpec<
     readonly ctor: C;
     readonly stride: S;
     readonly tag: string;
+    /** Set by `enumColumn` / `flagsColumn`: which values the column accepts. */
+    readonly named?: "enum" | "flags";
+    /** The check an enum or flags column runs on every value. */
+    readonly check?: ValueCheck;
 }
+
+/**
+ * What an enum or flags column runs on every value on its way in. It sits next
+ * to the plain `NumberBuffer` rather than in a subclass of it: a second buffer
+ * class turns every buffer's `push` polymorphic, and a process that used one
+ * enum column then wrote its plain columns 10–40% slower.
+ */
+export interface ValueCheck {
+    /**
+     * Whether the value may go in. A pure predicate — no index, no throw, no
+     * number-or-NaN result — so engines inline it into the push loop; each of
+     * those made `pushMany` 1.5–2x slower. An accepted value is stored as
+     * `value >>> 0`: unchanged for an enum, the unsigned bits of a flag mask.
+     */
+    readonly accepts: (value: number) => boolean;
+    /** Throws the `RangeError` for a refused value. Only ever called cold. */
+    refuse(label: string, value: number, index: number): never;
+}
+
+// What `ColumnStore.push` does with each column, decided once per store.
+const PLAIN = 0;
+const CHECKED = 1;
+const STRIDED = 2;
+const STRING = 3;
 
 export interface StringRefColumnSpec {
     readonly kind: "stringRef";
@@ -41,13 +71,48 @@ export const i32Pair = () => numColumn(Int32Array, 2 as const);
 export const stringRef = (): StringRefColumnSpec => ({ kind: "stringRef", tag: "strRef" });
 
 export type ColumnWriteValue<S extends ColumnSpec> =
-    S extends NumColumnSpec<infer ST> ? (ST extends 1 ? number : ArrayLike<number>) : string;
+    S extends EnumColumnSpec<infer V, any>
+        ? V
+        : S extends NumColumnSpec<infer ST>
+          ? ST extends 1
+              ? number
+              : ArrayLike<number>
+          : string;
 
 export type ColumnReadValue<S extends ColumnSpec> =
-    S extends NumColumnSpec<infer ST> ? (ST extends 1 ? number : number[]) : string;
+    S extends EnumColumnSpec<infer V, any>
+        ? V
+        : S extends NumColumnSpec<infer ST>
+          ? ST extends 1
+              ? number
+              : number[]
+          : string;
 
 export type ColumnView<S extends ColumnSpec> =
-    S extends NumColumnSpec<number, infer C> ? InstanceType<C> : Uint32Array;
+    S extends EnumColumnSpec<infer V, any>
+        ? EnumCodes<V>
+        : S extends FlagsColumnSpec<any>
+          ? FlagCodes
+          : S extends NumColumnSpec<number, infer C>
+            ? InstanceType<C>
+            : Uint32Array;
+
+/** The enum and flag columns among `columns`, as sections counted from `start`. */
+export const namedColumnSections = (columns: Columns, start: number): NamedSection[] =>
+    Object.entries(columns).flatMap(([column, spec], i) => namedSectionOf(spec, start + i, column));
+
+export const namedSectionOf = (spec: ColumnSpec, section: number, column = ""): NamedSection[] =>
+    spec.kind === "num" && spec.named
+        ? [
+              {
+                  section,
+                  column,
+                  kind: spec.named,
+                  members: (spec as EnumColumnSpec | FlagsColumnSpec).members,
+                  ctor: spec.ctor as NamedSection["ctor"],
+              },
+          ]
+        : [];
 
 export type Columns = Record<string, ColumnSpec>;
 
@@ -56,6 +121,69 @@ export const columnsSignature = (cols: Columns): string =>
         .map((k) => `${k}=${cols[k].tag}`)
         .join(",");
 
+type Writer = (item: Record<string, unknown>) => void;
+type WriterFactory = (
+    stores: (NumberBuffer | U32Buffer)[],
+    checks: (ValueCheck | undefined)[],
+    labels: string[],
+    strings: StringInterner,
+) => Writer;
+
+// One factory per column layout — names, modes and strides — shared by every
+// store with that layout, so they all run the same compiled code. null records
+// a layout that could not be compiled, so it is not tried again.
+const writers = new Map<string, WriterFactory | null>();
+
+/**
+ * A `push` written out for one layout: each column read by a constant name,
+ * each store in a local, no dispatch on the column's kind. Reading
+ * `item[keys[i]]` in a loop was most of what a row cost — this runs a
+ * three-column row 1.8x faster on V8 and 1.5x on JSC. Null where generated code
+ * is not allowed (a page whose CSP forbids eval); the loop in `push` covers it.
+ */
+const writerFor = (keys: string[], modes: number[], strides: number[]): WriterFactory | null => {
+    const id = `${modes.join(",")}|${strides.join(",")}|${JSON.stringify(keys)}`;
+    if (writers.has(id)) return writers.get(id)!;
+
+    const locals: string[] = [];
+    const checked: string[] = [];
+    const lines: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+        // A JSON string is a valid JS string literal: any column name is safe here.
+        const value = `item[${JSON.stringify(keys[i])}]`;
+        locals.push(`const s${i} = stores[${i}];`);
+        if (modes[i] === PLAIN) {
+            lines.push(`s${i}.push(${value});`);
+        } else if (modes[i] === CHECKED) {
+            // Read and checked before anything is written, so a refused row
+            // leaves every column as it was.
+            locals.push(`const c${i} = checks[${i}], a${i} = c${i}.accepts, l${i} = labels[${i}];`);
+            checked.push(`const v${i} = ${value}; if (!a${i}(v${i})) c${i}.refuse(l${i}, v${i}, s${i}.length);`);
+            lines.push(`s${i}.pushUnchecked(v${i} >>> 0);`);
+        } else if (modes[i] === STRIDED) {
+            lines.push(`s${i}.pushStride(${value}, ${strides[i]});`);
+        } else {
+            lines.push(`s${i}.push(strings.add(${value} ?? ""));`);
+        }
+    }
+    lines.unshift(...checked);
+
+    let factory: WriterFactory | null = null;
+    try {
+        factory = new Function(
+            "stores",
+            "checks",
+            "labels",
+            "strings",
+            `${locals.join("\n")}\nreturn function write(item) {\n${lines.join("\n")}\n};`,
+        ) as WriterFactory;
+    } catch {
+        // No eval here: the generic loop stays.
+    }
+    writers.set(id, factory);
+    return factory;
+};
+
 export class ColumnStore<C extends Columns> {
     // Parallel arrays, resolved once in the constructor. `push` used to call
     // Object.keys(this.columns) on every item, allocating a fresh string array
@@ -63,7 +191,12 @@ export class ColumnStore<C extends Columns> {
     private readonly keys: string[];
     private readonly specs: ColumnSpec[];
     private readonly stores: (NumberBuffer | U32Buffer)[];
+    private readonly checks: (ValueCheck | undefined)[];
+    private readonly labels: string[];
+    private readonly modes: number[];
+    private readonly strides: number[];
     private readonly firstStride: number;
+    private readonly write: Writer | null;
 
     constructor(
         public readonly columns: C,
@@ -72,13 +205,21 @@ export class ColumnStore<C extends Columns> {
     ) {
         this.keys = Object.keys(columns);
         this.specs = this.keys.map((key) => columns[key]);
-        this.stores = this.specs.map((spec, i) => {
-            const name = label === undefined ? this.keys[i] : `${label}.${this.keys[i]}`;
-            return spec.kind === "num" ? new NumberBuffer(spec.ctor, name) : new U32Buffer();
-        });
+        this.labels = this.keys.map((key) => (label === undefined ? key : `${label}.${key}`));
+        this.stores = this.specs.map((spec, i) =>
+            spec.kind === "num" ? new NumberBuffer(spec.ctor, this.labels[i]) : new U32Buffer(),
+        );
+        this.checks = this.specs.map((spec) => (spec.kind === "num" && spec.stride === 1 ? spec.check : undefined));
+        this.modes = this.specs.map((spec, i) =>
+            spec.kind === "stringRef" ? STRING : spec.stride !== 1 ? STRIDED : this.checks[i] ? CHECKED : PLAIN,
+        );
+        this.strides = this.specs.map((spec) => (spec.kind === "num" ? spec.stride : 1));
 
         const first = this.specs[0];
         this.firstStride = first !== undefined && first.kind === "num" ? first.stride : 1;
+
+        const factory = writerFor(this.keys, this.modes, this.strides);
+        this.write = factory && factory(this.stores, this.checks, this.labels, strings);
     }
 
     /** Live views of what has been written so far, keyed by column name. */
@@ -89,22 +230,32 @@ export class ColumnStore<C extends Columns> {
     }
 
     push(item: { [K in keyof C]: ColumnWriteValue<C[K]> }) {
-        const { keys, specs, stores } = this;
+        if (this.write !== null) {
+            this.write(item as Record<string, unknown>);
+            return;
+        }
+
+        const { keys, modes, stores } = this;
+
+        // As the generated writer does: refuse the row before writing any of it.
+        for (let i = 0; i < keys.length; i++) {
+            if (modes[i] !== CHECKED) continue;
+            const value = (item as Record<string, unknown>)[keys[i]] as number;
+            if (!this.checks[i]!.accepts(value)) this.checks[i]!.refuse(this.labels[i], value, stores[i].length);
+        }
 
         for (let i = 0; i < keys.length; i++) {
-            const spec = specs[i];
             const value = (item as Record<string, unknown>)[keys[i]];
+            const mode = modes[i];
 
-            if (spec.kind === "stringRef") {
-                (stores[i] as U32Buffer).push(this.strings.add((value as string) ?? ""));
-                continue;
-            }
-
-            const store = stores[i] as NumberBuffer;
-            if (spec.stride === 1) {
-                store.push(value as number);
+            if (mode === PLAIN) {
+                (stores[i] as NumberBuffer).push(value as number);
+            } else if (mode === CHECKED) {
+                (stores[i] as NumberBuffer).pushUnchecked((value as number) >>> 0);
+            } else if (mode === STRIDED) {
+                (stores[i] as NumberBuffer).pushStride(value as ArrayLike<number>, this.strides[i]);
             } else {
-                store.pushStride(value as ArrayLike<number>, spec.stride);
+                (stores[i] as U32Buffer).push(this.strings.add((value as string) ?? ""));
             }
         }
     }

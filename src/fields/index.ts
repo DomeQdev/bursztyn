@@ -35,11 +35,21 @@ export {
 export { pairIndex, PairIndexBuilder, PairIndexReader } from "./pairIndex.ts";
 export {
     enumArray,
+    enumColumn,
     EnumArrayBuilder,
     EnumArrayField,
     type EnumCodes,
+    type EnumColumnSpec,
     type EnumMembers,
     type EnumName,
     type EnumSource,
     type EnumValue,
 } from "./enum.ts";
+export {
+    flagsArray,
+    flagsColumn,
+    FlagsArrayBuilder,
+    FlagsArrayField,
+    type FlagCodes,
+    type FlagsColumnSpec,
+} from "./flags.ts";

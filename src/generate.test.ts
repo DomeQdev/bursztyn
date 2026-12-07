@@ -10,7 +10,10 @@ import {
     diffManifest,
     emptyJournal,
     enumArray,
+    enumColumn,
     fieldsNeedingData,
+    flagsArray,
+    flagsColumn,
     hashLookup,
     i32Pair,
     multiBucketArray,
@@ -104,6 +107,13 @@ describe("renderField", () => {
             ["chunked:Int32Array:delta", "chunkedArray(Int32Array, { delta: true })"],
             ["enum:Bus=0,Tram=1", "enumArray({ Bus: 0, Tram: 1 })"],
             ["enum:Night-bus=0,Tram=300", 'enumArray({ "Night-bus": 0, Tram: 300 })'],
+            ["flags:Step=0,Ramp=3", "flagsArray({ Step: 1 << 0, Ramp: 1 << 3 })"],
+            ["bucketArray:enum:Bus=0:Tram=1", "bucketArray(enumColumn({ Bus: 0, Tram: 1 }))"],
+            ["keyedIndex:flags:A=0:B=1", "keyedIndex(flagsColumn({ A: 1 << 0, B: 1 << 1 }))"],
+            [
+                "multiBucketArray:to=Uint32Array:1,mode=enum:Walk=0:Bus=1,access=flags:Step=0",
+                "multiBucketArray({ to: u32(), mode: enumColumn({ Walk: 0, Bus: 1 }), access: flagsColumn({ Step: 1 << 0 }) })",
+            ],
         ];
 
         for (const [signature, expected] of cases) {
@@ -477,7 +487,7 @@ describe("enum changes", () => {
 
         expect(fieldsNeedingData(result.change!)).toEqual([]);
         expect(source).toContain("stopMode: enumArray({ Bus: 0, Trolleybus: 1, Tram: 2, Metro: 3 })");
-        expect(source).toContain("Enum values renumbered by member name: stopMode");
+        expect(source).toContain("Enum values and flags renumbered by member name: stopMode");
         expect(source).not.toContain("pending");
         expect(source).not.toContain("todo");
         expect(source).not.toContain("remaps");
@@ -550,7 +560,104 @@ describe("enum changes", () => {
 
         expect(() => defineMigrations({ hash: "0", entries: [{ ...entry, pending: ["stopMode"] }] })).not.toThrow();
         expect(() => defineMigrations({ hash: "0", entries: [entry as any] })).toThrow(
-            /remaps\.stopMode\.Tram is "", which is not a member of the enum it defines \(Bus\)/,
+            /remaps\.stopMode\.Tram is "", which is not a member of the new enum \(Bus\)/,
+        );
+    });
+});
+
+describe("enum and flags columns in generated migrations", () => {
+    const Mode = { Walk: 0, Bus: 1, Tram: 2 } as const;
+    const Access = { Step: 1 << 0, Ramp: 1 << 1 } as const;
+    const withTransfers = (mode: Record<string, number>, access: Record<string, number>) => ({
+        ...baseFields,
+        transfers: multiBucketArray({ to: u32(), mode: enumColumn(mode), access: flagsColumn(access) }),
+    });
+
+    const generateFrom = (before: any, after: any, importFrom = "bursztyn-db") => {
+        const { snapshot, journal } = initial(before);
+        return planGeneration({
+            compiled: defineSchema({ fields: after }).compiled,
+            journal,
+            previous: snapshot,
+            out: "./amber",
+            importFrom,
+            timestamp: TIMESTAMP,
+        });
+    };
+
+    it("needs nothing filled in when columns keep every name", () => {
+        const result = generateFrom(
+            withTransfers(Mode, Access),
+            withTransfers({ Walk: 0, Bus: 1, Trolleybus: 2, Tram: 3 }, { Step: 1, Lift: 2, Ramp: 4 }),
+        );
+
+        expect(fieldsNeedingData(result.change!)).toEqual([]);
+        expect(migrationSource(result)).toContain(
+            "transfers: multiBucketArray({ to: u32(), mode: enumColumn({ Walk: 0, Bus: 1, Trolleybus: 2, Tram: 3 }), " +
+                "access: flagsColumn({ Step: 1 << 0, Lift: 1 << 1, Ramp: 1 << 2 }) }),",
+        );
+        expect(migrationSource(result)).not.toContain("pending");
+    });
+
+    it("asks per column, and points out a likely rename of a flag", () => {
+        const result = generateFrom(withTransfers(Mode, Access), withTransfers({ Walk: 0, Bus: 1 }, { Step: 1, Wheelchair: 2 }));
+        const source = migrationSource(result);
+
+        expect(source).toContain('transfers: { mode: { Tram: "" }, access: { Ramp: "" } },');
+        expect(source).toContain("// access.Ramp (bit 1): Wheelchair took its bit — a rename?");
+        expect(source).toContain("or, for a flag, false to clear the bit");
+        expect(source).toContain('pending: ["transfers"]');
+    });
+
+    it("writes a migration that renumbers the columns of old snapshots", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "bursztyn-columns-"));
+        try {
+            const index = pathToFileURL(join(import.meta.dir, "index.ts")).href;
+            const before = withTransfers(Mode, Access);
+            const after = withTransfers({ Walk: 0, Rail: 1, Bus: 2 }, { Ramp: 1, Step: 2 });
+            const filled = migrationSource(generateFrom(before, after, index))
+                .replace('Tram: ""', 'Tram: "Rail"')
+                .replace(/\s*pending: \[[^\]]*\],/, "");
+            const file = join(dir, "0001_step.ts");
+            await writeFile(file, filled);
+            const step = (await import(pathToFileURL(file).href)).default;
+
+            const compiled = defineSchema({ fields: after }).compiled;
+            const schema = defineSchema({
+                fields: after,
+                migrations: defineMigrations({
+                    hash: compiled.hash.toString(),
+                    fields: compiled.layout.map((e) => [e.name, e.signature, e.sectionCount] as [string, string, number]),
+                    entries: [step],
+                }),
+            });
+
+            const legacy = defineSchema({ fields: before }).builder();
+            legacy.builders.stopId.pushString("a");
+            legacy.builders.stopName.pushString("A");
+            legacy.builders.stopLat.push(1);
+            legacy.builders.stopRoutes.addBucket([]);
+            legacy.builders.transfers.addBucket([
+                { to: 1, mode: Mode.Tram, access: Access.Ramp },
+                { to: 2, mode: Mode.Bus, access: Access.Step | Access.Ramp },
+            ]);
+
+            const { readers, report } = await schema.open(legacy.build(), { migrate: true });
+            expect(report.steps[0].remapped).toEqual(["transfers"]);
+            expect(Array.from(readers.transfers.mode as unknown as Uint8Array)).toEqual([1, 2]);
+            expect(Array.from(readers.transfers.access as unknown as Uint8Array)).toEqual([1, 3]);
+            expect(Array.from(readers.transfers.to)).toEqual([1, 2]);
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it("refuses at import a column remap that targets no member", () => {
+        const transfers = multiBucketArray({ to: u32(), mode: enumColumn({ Walk: 0 }), access: flagsColumn({ Step: 1 }) });
+        const entry = { id: "0001_change_transfers", defines: { transfers }, remaps: { transfers: { mode: { Tram: "" }, access: { Ramp: false } } } };
+
+        expect(() => defineMigrations({ hash: "0", entries: [entry as any] })).toThrow(
+            /remaps\.transfers\.mode\.Tram is "", which is not a member of the new enum \(Walk\)/,
         );
     });
 });

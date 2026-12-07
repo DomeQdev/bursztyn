@@ -1,10 +1,13 @@
-import type { AnyTypedArray, BuilderContext, Field, FieldSection, ReaderContext } from "../types.ts";
+import type { AnyTypedArray, BuilderContext, Field, FieldSection, NamedSection, ReaderContext } from "../types.ts";
 import { NumberBuffer, U32Buffer } from "../growable.ts";
 import type { StringInterner } from "../strings.ts";
 import {
     ColumnStore,
     columnsSignature,
+    namedColumnSections,
+    namedSectionOf,
     readColumns,
+    type ValueCheck,
     type Columns,
     type ColumnSpec,
     type ColumnView,
@@ -15,9 +18,9 @@ export class BucketArrayBuilder<S extends ColumnSpec> {
     // The single column is held directly instead of through ColumnStore:
     // routing every value through `store.push({ data: value })` allocated a
     // wrapper object per item, on the path that runs once per element written.
-    private readonly store: NumberBuffer | U32Buffer;
-    private readonly stride: number;
-    private readonly ptrBuf = new U32Buffer();
+    protected readonly store: NumberBuffer | U32Buffer;
+    protected readonly stride: number;
+    protected readonly ptrBuf = new U32Buffer();
 
     constructor(
         private readonly spec: S,
@@ -27,6 +30,15 @@ export class BucketArrayBuilder<S extends ColumnSpec> {
         this.store = spec.kind === "num" ? new NumberBuffer(spec.ctor, label) : new U32Buffer();
         this.stride = spec.kind === "num" ? spec.stride : 1;
         this.ptrBuf.push(0);
+
+        // An enum or flags column is written by a class of its own, so this
+        // one's `push` and `addBucket` never see a second kind of builder.
+        // Sharing them — a check branch here, or an own `push` on checked
+        // instances — made plain bucket writes 20–60% slower on both engines
+        // in any process that also wrote an enum column.
+        if (new.target === BucketArrayBuilder && checkOf(spec)) {
+            return new CheckedBucketArrayBuilder(spec, strings, label);
+        }
     }
 
     get ptr(): Uint32Array {
@@ -70,6 +82,35 @@ export class BucketArrayBuilder<S extends ColumnSpec> {
     }
 }
 
+/** The check an enum or flags column of stride 1 carries; undefined for any other column. */
+export const checkOf = (spec: ColumnSpec): ValueCheck | undefined =>
+    spec.kind === "num" && spec.stride === 1 ? spec.check : undefined;
+
+/** A bucket column of enum values or flag masks: every value checked on the way in. */
+class CheckedBucketArrayBuilder<S extends ColumnSpec> extends BucketArrayBuilder<S> {
+    private readonly check: ValueCheck;
+
+    constructor(
+        spec: S,
+        strings: StringInterner,
+        private readonly label: string,
+    ) {
+        super(spec, strings, label);
+        this.check = checkOf(spec)!;
+    }
+
+    override push(value: ColumnWriteValue<S>) {
+        const store = this.store as NumberBuffer;
+        if (!this.check.accepts(value as number)) this.check.refuse(this.label, value as number, store.length);
+        store.pushUnchecked((value as number) >>> 0);
+    }
+
+    override addBucket(values: ArrayLike<ColumnWriteValue<S>>) {
+        for (let i = 0; i < values.length; i++) this.push(values[i]);
+        this.endBucket();
+    }
+}
+
 /**
  * A bucket is read in place: `slice(i)` is a view of it, and `ptr` / `data` are
  * there for a loop that would rather not create one. There is deliberately no
@@ -110,9 +151,12 @@ export class BucketArrayReader<S extends ColumnSpec> {
 
 class BucketArrayField<S extends ColumnSpec> implements Field<BucketArrayBuilder<S>, BucketArrayReader<S>> {
     sectionCount = 2;
-    constructor(private spec: S) {}
+    constructor(readonly spec: S) {}
     signature() {
         return `bucketArray:${this.spec.tag}`;
+    }
+    namedSections(): NamedSection[] {
+        return namedSectionOf(this.spec, 1);
     }
     createBuilder(ctx: BuilderContext) {
         return new BucketArrayBuilder(this.spec, ctx.strings, ctx.name ?? "data");
@@ -192,11 +236,14 @@ class MultiBucketArrayField<C extends Columns> implements Field<
 > {
     readonly sectionCount: number;
 
-    constructor(private columns: C) {
+    constructor(readonly columns: C) {
         this.sectionCount = 1 + Object.keys(columns).length;
     }
     signature() {
         return `multiBucketArray:${columnsSignature(this.columns)}`;
+    }
+    namedSections(): NamedSection[] {
+        return namedColumnSections(this.columns, 1);
     }
     createBuilder(ctx: BuilderContext) {
         return new MultiBucketArrayBuilder(this.columns, ctx.strings, ctx.name);

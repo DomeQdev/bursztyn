@@ -94,6 +94,7 @@ the offending value is thrown at the `push` that overflows, not later at `build(
 | `stringRefArray()` | `Uint32Array` | A column of string ids — `strings.get(ids[i])`. |
 | `numArray(Ctor)` | that typed array | A plain numeric column. |
 | `enumArray(Enum)` | `EnumCodes<Enum>` — a typed array | A column of a numeric `enum`'s values, renumbered by name in migrations. |
+| `flagsArray(Enum)` | `FlagCodes` — a typed array | A bitmask per row over an enum of single-bit flags, moved bit by bit by name. |
 | `rawBytes()` | `Uint8Array` | Opaque bytes (a serialized spatial index, a bitmap…). |
 | `bucketArray(spec)` | `BucketArrayReader` | A variable-length list per entity, CSR-style. |
 | `multiBucketArray({…})` | columns + `ptr` | Same, with several parallel columns per item. |
@@ -106,7 +107,8 @@ the offending value is thrown at the `push` that overflows, not later at `build(
 | `chunkedArray(Ctor, { delta? })` | `ChunkedArrayReader` | Same, in chunks that decode on their own. |
 
 Column specs for the bucket/index families: `u8() u16() u32() i8() i16() i32() f32() f64()`,
-`i32Pair()` (stride 2, e.g. a coordinate), `stringRef()`, or `numColumn(Ctor, stride)` for anything else.
+`i32Pair()` (stride 2, e.g. a coordinate), `stringRef()`, `enumColumn(Enum)` and `flagsColumn(Enum)`
+(see [Enum and flags columns](#enum-and-flags-columns)), or `numColumn(Ctor, stride)` for anything else.
 
 ```ts
 stopEntrances: multiBucketArray({
@@ -155,7 +157,7 @@ A chunk decodes without the ones before it, and the chunks of a field sit back t
 of chunks — fifteen-minute blocks of a day, say — is one contiguous byte range. See
 [Reading over a network](#reading-over-a-network).
 
-### Enum columns
+### Enum and flags columns
 
 `enumArray` takes a numeric `enum` — or a `{ Name: 0, … } as const` object — and stores the enum's
 own values, so reading one is an indexed load and comparing it is comparing two numbers:
@@ -180,6 +182,32 @@ The column is a `Uint8Array` while every value fits a byte, then `Uint16Array`, 
 Values must be non-negative integers, one name per value. String enums are refused — the column
 stores numbers. A `const enum` has no object at run time, so use a plain `enum`; Node's type stripping
 does not accept `enum` either, which is what the `as const` form is for.
+
+When a row holds several values at once, make them flags and store the mask. `flagsArray` takes an
+enum whose members are single bits; `None = 0` and combinations like `All` are aliases, kept out of
+the signature (`flags:Step=0,Ramp=1` — names and bit numbers):
+
+```ts
+enum Access { None = 0, Step = 1 << 0, Ramp = 1 << 1, Lift = 1 << 2 }
+
+stopAccess: flagsArray(Access),
+
+builders.stopAccess.push(Access.Step | Access.Lift);   // a bit no flag names is a RangeError
+(readers.stopAccess[i] & Access.Lift) !== 0;           // the reader is the snapshot's masks
+schema.fields.stopAccess.namesOf(mask);                // ["Step", "Lift"], for logs
+```
+
+Both work as columns inside the bucket and index families, with the same checks, types and
+migrations — `enumColumn(Mode)` and `flagsColumn(Access)` are numeric columns of stride 1 to
+everything that stores them:
+
+```ts
+transfers: multiBucketArray({ to: u32(), mode: enumColumn(Mode), access: flagsColumn(Access) }),
+tripTransfers: bucketArray(enumColumn(TripTransferType)),
+
+readers.transfers.mode[i] === Mode.Tram;                // typed as Mode
+readers.tripTransfers.slice(trip);                      // EnumCodes<TripTransferType>
+```
 
 ### Reading without allocating
 
@@ -235,6 +263,11 @@ await writeSnapshotFile("germany.brsz", builder);      // not builder.build()
 
 An index built in key order costs nothing extra to finalise: a `sortedU32Index` whose keys arrived
 ascending is written as it stands, without a sort.
+
+A row of `multiBucketArray` or `pairIndex` is written by a function generated once per column layout,
+which reads each column by its name as a constant — about 20 ns a row for three columns on Node and
+35 on Bun, against 50 for a loop over the column names. Generating it takes `new Function`; on a page
+whose Content-Security-Policy forbids that, the same loop is used instead, with the same results.
 
 ## Reading over a network
 
@@ -468,14 +501,18 @@ stable and every carried `stringRefArray` keeps resolving. Add new strings in `u
 
 ### Enum migrations
 
-An `enumArray` whose members changed needs no code. The generated step defines the new member list,
-and at migrate time old values are matched to new ones by member name:
+A field whose only change is the members of its enums or flags needs no code — an `enumArray`, a
+`flagsArray`, or a bucket or index field with `enumColumn` / `flagsColumn` columns. The generated step
+defines the new member lists, and at migrate time old values are matched to new ones by member name.
+Only the enum and flags sections are rewritten; offsets, hash tables and every other column of the
+field are carried as bytes.
 
-| Change to the enum | What happens |
+| Change to the enum or flags | What happens |
 | --- | --- |
-| A member appended, every old value unchanged | The bytes are carried as they are. |
+| A member appended, every old number unchanged | The bytes are carried as they are. |
 | A member inserted, or values renumbered | Each value is mapped by name in one pass over the column. |
-| A value past 255 (or 65535) | The column widens, and is mapped the same way. |
+| A flag moved to another bit | Every mask is rebuilt bit by bit, through a table per byte. |
+| A value past 255 (or a flag past bit 7, …) | The column widens, and is mapped the same way. |
 | A member removed or renamed | You say where its rows go, in `remaps`. |
 
 ```ts
@@ -493,9 +530,21 @@ remaps: {
 ```
 
 A target is a member of the new enum, and is type-checked against the one the step defines. `null`
-says no snapshot should hold that member: a row that does fails the migration, naming the row. A
-placeholder left at `""` once `pending` is cleared is refused at import. To compute the column
-yourself instead, list the field in `rebuilds` and fill it in `up()`.
+says no snapshot should hold that member: a row that does fails the migration, naming the row. A flag
+can also be `false`, which clears its bit — the one way to drop a flag's information on purpose. A
+field with several enum or flags columns takes one map per column:
+
+```ts
+remaps: {
+    transfers: { mode: { Tram: "Rail" }, access: { Ramp: false } },
+    tripTransfers: { MinimumTime: "MinTime" },
+},
+```
+
+A placeholder left at `""` once `pending` is cleared is refused at import. To compute the column
+yourself instead, list the field in `rebuilds` and fill it in `up()`. A field that changed in more
+than its member lists — a column added next to the enum, say — is not renumbered; it is yours to
+fill in `up()`, like any other change.
 
 ### The migration spec
 
@@ -508,7 +557,7 @@ The CLI fills these in; you mostly only ever edit `up`.
 | `renames` | `{ oldName: "newName" }` — carried raw, no rebuild. |
 | `drops` | Fields intentionally removed, or intentionally left empty. |
 | `rebuilds` | Type unchanged but contents must be recomputed; opts the field out of auto-carry. |
-| `remaps` | `{ field: { OldMember: "NewMember" \| null } }` — where a removed enum member's rows go. |
+| `remaps` | `{ field: { OldMember: "NewMember" \| null } }` — where a removed enum member's or flag's rows go; `false` clears a flag; one map per column for a multi-column field. |
 | `pending` | Names still holding a `todo()` placeholder. Non-empty means the app will not start. |
 | `up(ctx)` | Fills anything `defines` / `rebuilds` introduced. May be async. |
 
@@ -573,7 +622,7 @@ const { report } = await schema.migrate(bytes);
 report.migrated;                  // false if the snapshot was already current
 report.steps[0].carried;          // ["stopId", "stopName", "stopRoutes", …]
 report.steps[0].rebuilt;          // ["stopLat"]
-report.steps[0].remapped;         // ["stopMode"] — enum values renumbered by name
+report.steps[0].remapped;         // ["stopMode"] — enum values or flags renumbered by name
 report.steps[0].added;            // ["stopBearing"]
 report.steps[0].bytesBefore;      // and bytesAfter
 ```
@@ -680,6 +729,7 @@ bucketArray.slice(i) / .range(i) / .bucketLength(i) / .ptr / .data
 multiBucketArray.<column> / .ptr / .range(i) / .bucketLength(i)
 sortedU32Index.find(key)
 enumArray(Enum).nameOf(value)                    // → member name, for logs
+flagsArray(Enum).namesOf(mask)                   // → flag names, for logs; also enumColumn / flagsColumn
 trigramIndex.search(query, { limit, dynamicCutoffRatio })  // → [{ idx, score }]
 ```
 

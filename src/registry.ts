@@ -16,7 +16,21 @@ import {
     trigramIndex,
 } from "./fields/index.ts";
 import { stringTable } from "./strings.ts";
-import { enumFromSignature } from "./fields/enum.ts";
+import { enumColumnFromTag, enumFromSignature } from "./fields/enum.ts";
+import { flagsColumnFromTag, flagsFromSignature } from "./fields/flags.ts";
+
+// A named-value column or field whose member list does not parse — or parses
+// into something the constructor refuses — is as unreadable as an unknown kind.
+const readNamed = <T>(signature: string, read: () => T | null): T => {
+    let result: T | null = null;
+    try {
+        result = read();
+    } catch {
+        // fall through to the refusal below
+    }
+    if (result === null) throw new UnknownSignatureError(signature);
+    return result;
+};
 import type { IntegerArrayConstructor } from "./fields/coded.ts";
 import type { Field, TypedArrayConstructor } from "./types.ts";
 
@@ -40,6 +54,8 @@ const typedArrayByName = (name: string, signature: string): TypedArrayConstructo
 
 const columnFromTag = (tag: string, signature: string): ColumnSpec => {
     if (tag === "strRef") return stringRef();
+    if (tag.startsWith("enum:")) return readNamed(signature, () => enumColumnFromTag(tag));
+    if (tag.startsWith("flags:")) return readNamed(signature, () => flagsColumnFromTag(tag));
 
     const sep = tag.lastIndexOf(":");
     if (sep === -1) throw new UnknownSignatureError(signature);
@@ -98,16 +114,10 @@ export const fieldFromSignature = (signature: string): Field<any, any> => {
             const { ctor, options } = codedFromTag(rest, signature);
             return chunkedArray(ctor, options);
         }
-        case "enum": {
-            let field: Field<any, any> | null = null;
-            try {
-                field = enumFromSignature(signature);
-            } catch {
-                // A malformed member list is as unreadable as an unknown kind.
-            }
-            if (!field) throw new UnknownSignatureError(signature);
-            return field;
-        }
+        case "enum":
+            return readNamed(signature, () => enumFromSignature(signature));
+        case "flags":
+            return readNamed(signature, () => flagsFromSignature(signature));
         case "hashLookup":
             return hashLookup(rest.length > 0 ? { verifyVia: rest } : undefined);
         case "bucketArray":

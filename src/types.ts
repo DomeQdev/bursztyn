@@ -34,6 +34,22 @@ export interface Field<Builder = unknown, Reader = unknown> {
     createBuilder(ctx: BuilderContext): Builder;
     finalize(builder: Builder, name?: string): FieldSection[];
     createReader(ctx: ReaderContext): Reader;
+    /**
+     * The sections that hold enum or flag values, whose numbers a migration
+     * can move by member name without touching the rest of the field.
+     */
+    namedSections?(): NamedSection[];
+}
+
+/** One section of enum values (`enum`) or bitmasks over named flags (`flags`). */
+export interface NamedSection {
+    section: number;
+    /** The column within a multi-column field; "" for a field with one. */
+    column: string;
+    kind: "enum" | "flags";
+    /** `[name, value]` for an enum, `[name, bit]` for flags — sorted by the number. */
+    members: readonly (readonly [name: string, value: number])[];
+    ctor: Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor;
 }
 
 export interface BuilderContext {

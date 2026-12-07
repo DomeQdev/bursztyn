@@ -12,7 +12,10 @@ import {
 } from "./journal.ts";
 import type { CompiledSchema } from "./layout.ts";
 import type { FieldDiff } from "./errors.ts";
-import { EnumArrayField, parseEnumSignature } from "./fields/enum.ts";
+import { parseMembers } from "./fields/enum.ts";
+import { fieldFromSignature } from "./registry.ts";
+import { namedSectionsOf, renumberable } from "./renumber.ts";
+import type { Field } from "./types.ts";
 
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 const objectKey = (name: string) => (IDENTIFIER.test(name) ? name : JSON.stringify(name));
@@ -30,7 +33,40 @@ const COLUMN_ALIASES: Record<string, string> = {
     strRef: "stringRef()",
 };
 
+// The members as they are at this version, written out: the project's own enum
+// moves on, and a generated step must not move with it. Flags read as the
+// `1 << n` they are declared as.
+const renderMembers = (body: string, separator: "," | ":", kind: "enum" | "flags"): string | null => {
+    const members = parseMembers(body, separator);
+    if (!members) return null;
+    return `{ ${members.map(([name, value]) => `${objectKey(name)}: ${kind === "flags" ? `1 << ${value}` : value}`).join(", ")} }`;
+};
+
+const NAMED: [prefix: string, kind: "enum" | "flags", field: string, column: string][] = [
+    ["enum:", "enum", "enumArray", "enumColumn"],
+    ["flags:", "flags", "flagsArray", "flagsColumn"],
+];
+
+const renderNamed = (
+    text: string,
+    separator: "," | ":",
+    imports: Set<string>,
+): string | null => {
+    for (const [prefix, kind, field, column] of NAMED) {
+        if (!text.startsWith(prefix)) continue;
+        const members = renderMembers(text.slice(prefix.length), separator, kind);
+        if (!members) return null;
+        const ctor = separator === "," ? field : column;
+        imports.add(ctor);
+        return `${ctor}(${members})`;
+    }
+    return null;
+};
+
 const renderColumn = (tag: string, imports: Set<string>): string => {
+    const named = renderNamed(tag, ":", imports);
+    if (named) return named;
+
     const alias = COLUMN_ALIASES[tag];
     if (alias) {
         imports.add(alias.slice(0, alias.indexOf("(")));
@@ -90,13 +126,11 @@ export const renderField = (signature: string, imports: Set<string>): string => 
         case "pairIndex3":
             imports.add("pairIndex");
             return `pairIndex(${renderColumns(rest, imports)})`;
-        case "enum": {
-            // The members as they are at this version, written out: the
-            // project's own enum moves on, and this step must not move with it.
-            const members = parseEnumSignature(signature);
-            if (!members) break;
-            imports.add("enumArray");
-            return `enumArray({ ${members.map(([name, value]) => `${objectKey(name)}: ${value}`).join(", ")} })`;
+        case "enum":
+        case "flags": {
+            const named = renderNamed(signature, ",", imports);
+            if (named) return named;
+            break;
         }
     }
 
@@ -110,11 +144,21 @@ const READER_TYPES: Record<string, string> = {
     stringRefArray: "Uint32Array",
 };
 
+const fieldOrNull = (signature: string): Field<any, any> | null => {
+    try {
+        return fieldFromSignature(signature);
+    } catch {
+        return null;
+    }
+};
+
 const readerType = (signature: string): string | undefined => {
     if (signature.startsWith("num:")) return signature.slice(4);
     if (signature.startsWith("coded:")) return signature.split(":")[1];
-    const members = parseEnumSignature(signature);
-    if (members) return new EnumArrayField(members).ctor.name;
+    if (/^(enum|flags):/.test(signature)) {
+        const field = fieldOrNull(signature);
+        if (field) return namedSectionsOf(field)[0]?.ctor.name;
+    }
     return READER_TYPES[signature];
 };
 
@@ -205,41 +249,58 @@ export const renameCandidates = (
 
 export interface EnumChange {
     name: string;
-    /** Old members with no member of the same name in the new enum. */
+    /** The column, in a field with several; "" for a field with one. */
+    column: string;
+    kind: "enum" | "flags";
+    /** Old members with no member of the same name in the new list — with their value, or bit. */
     vanished: { name: string; value: number }[];
-    /** New members, by value — a vanished member's value taken by one of these is likely a rename. */
+    /** New members, by value or bit — a vanished member's number taken by one of these is likely a rename. */
     appeared: Map<number, string>;
 }
 
-/** An enum field whose member list changed. Null for any other change. */
-export const enumChange = (name: string, before: string, after: string): EnumChange | null => {
-    const oldMembers = parseEnumSignature(before);
-    const newMembers = parseEnumSignature(after);
-    if (!oldMembers || !newMembers) return null;
+/**
+ * One entry per enum or flags section of a field whose only change is those
+ * member lists. Null for any other change.
+ */
+export const enumChanges = (name: string, before: string, after: string): EnumChange[] | null => {
+    const old = fieldOrNull(before);
+    const now = fieldOrNull(after);
+    const pairs = old && now && renumberable(old, now);
+    if (!pairs) return null;
 
-    const newNames = new Set(newMembers.map(([member]) => member));
-    const oldNames = new Set(oldMembers.map(([member]) => member));
-    return {
-        name,
-        vanished: oldMembers
-            .filter(([member]) => !newNames.has(member))
-            .map(([member, value]) => ({ name: member, value })),
-        appeared: new Map(
-            newMembers.filter(([member]) => !oldNames.has(member)).map(([member, value]) => [value, member]),
-        ),
-    };
+    return pairs.map(([a, b]) => {
+        const newNames = new Set(b.members.map(([member]) => member));
+        const oldNames = new Set(a.members.map(([member]) => member));
+        return {
+            name,
+            column: b.column,
+            kind: b.kind,
+            vanished: a.members
+                .filter(([member]) => !newNames.has(member))
+                .map(([member, value]) => ({ name: member, value })),
+            appeared: new Map(
+                b.members.filter(([member]) => !oldNames.has(member)).map(([member, value]) => [value, member]),
+            ),
+        };
+    });
+};
+
+/** `enumChanges` for a field with exactly one enum or flags section. */
+export const enumChange = (name: string, before: string, after: string): EnumChange | null => {
+    const changes = enumChanges(name, before, after);
+    return changes && changes.length === 1 ? changes[0] : null;
 };
 
 /**
  * The fields a generated migration leaves for a person to fill — everything
- * added or changed, except an enum whose members can all be matched by name.
+ * added or changed, except enum and flags whose members all keep their names.
  */
 export const fieldsNeedingData = (change: SchemaChange): string[] => [
     ...change.added.map((field) => field.name),
     ...change.changed
         .filter((field) => {
-            const renumber = enumChange(field.name, field.before, field.after);
-            return !renumber || renumber.vanished.length > 0;
+            const changes = enumChanges(field.name, field.before, field.after);
+            return !changes || changes.some((entry) => entry.vanished.length > 0);
         })
         .map((field) => field.name),
 ];
@@ -278,27 +339,38 @@ const renderMigrationFile = (
     }
 
     const enums = change.changed
-        .map((field) => enumChange(field.name, field.before, field.after))
-        .filter((entry): entry is EnumChange => entry !== null);
-    const remapped = enums.filter((entry) => entry.vanished.length > 0);
+        .map((field) => ({ name: field.name, changes: enumChanges(field.name, field.before, field.after) }))
+        .filter((entry): entry is { name: string; changes: EnumChange[] } => entry.changes !== null);
+    const remapped = enums.filter((entry) => entry.changes.some((c) => c.vanished.length > 0));
     const needed = new Set(fieldsNeedingData(change));
     const filledInUp = definitions.filter(
         (field) => needed.has(field.name) && !remapped.some((entry) => entry.name === field.name),
     );
 
     if (remapped.length > 0) {
+        const flags = remapped.some((entry) => entry.changes.some((c) => c.kind === "flags" && c.vanished.length > 0));
         lines.push("    // Members that are gone: name the member each one's rows become, or null to fail");
-        lines.push("    // on any snapshot that still holds one.");
+        lines.push(`    // on any snapshot that still holds one${flags ? " — or, for a flag, false to clear the bit" : ""}.`);
         lines.push("    remaps: {");
         for (const entry of remapped) {
-            const pairs = entry.vanished.map((member) => `${objectKey(member.name)}: ""`);
-            for (const member of entry.vanished) {
-                const successor = entry.appeared.get(member.value);
-                if (successor) {
-                    lines.push(`        // ${member.name} (${member.value}): ${successor} took its value — a rename?`);
+            const gone = entry.changes.filter((c) => c.vanished.length > 0);
+            for (const c of gone) {
+                for (const member of c.vanished) {
+                    const successor = c.appeared.get(member.value);
+                    if (!successor) continue;
+                    const where = c.kind === "enum" ? `${member.value}` : `bit ${member.value}`;
+                    lines.push(
+                        `        // ${c.column ? `${c.column}.` : ""}${member.name} (${where}): ${successor} took its ` +
+                            `${c.kind === "enum" ? "value" : "bit"} — a rename?`,
+                    );
                 }
             }
-            lines.push(`        ${entry.name}: { ${pairs.join(", ")} },`);
+            const mapOf = (c: EnumChange) => `{ ${c.vanished.map((member) => `${objectKey(member.name)}: ""`).join(", ")} }`;
+            lines.push(
+                gone.length === 1 && gone[0].column === ""
+                    ? `        ${entry.name}: ${mapOf(gone[0])},`
+                    : `        ${entry.name}: { ${gone.map((c) => `${objectKey(c.column)}: ${mapOf(c)}`).join(", ")} },`,
+            );
         }
         lines.push("    },");
     }
@@ -334,7 +406,7 @@ const renderMigrationFile = (
         lines.push("    },");
     }
 
-    const renumbered = enums.filter((entry) => entry.vanished.length === 0).map((entry) => entry.name);
+    const renumbered = enums.filter((entry) => !remapped.includes(entry)).map((entry) => entry.name);
     const carried = previous
         .map((entry) => entry.name)
         .filter((name) => !definitions.some((field) => field.name === name));
@@ -354,7 +426,7 @@ const renderMigrationFile = (
                 `// Carried over untouched: ${carried.join(", ")}\n`
               : "// Generated by bursztyn. Nothing to fill in — every field is carried over.\n") +
         (renumbered.length > 0
-            ? `// Enum values renumbered by member name: ${renumbered.join(", ")}\n`
+            ? `// Enum values and flags renumbered by member name: ${renumbered.join(", ")}\n`
             : "");
 
     return (

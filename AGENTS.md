@@ -48,7 +48,7 @@ file (`NNNN_*.ts`):
 1. the body of `up()`,
 2. the `pending` array — you *delete names from* it,
 3. `rebuilds`, when you need to take over a field that would otherwise be carried,
-4. the targets in `remaps` — the `""` placeholders the CLI writes for removed enum members.
+4. the targets in `remaps` — the `""` placeholders the CLI writes for removed enum members and flags.
 
 Everything else — `index.ts`, `meta/*.json`, and a migration's `id` / `defines` / `renames` /
 `drops` — was written to match a recorded diff. The CLI diffs your schema against `meta/`, so
@@ -81,8 +81,8 @@ until `pending` is empty — a half-finished migration cannot start the app or p
 | Rename a field | `renames: { old: "new" }` | nothing — the bytes are carried |
 | Change a field's type | `defines: { x: <new ctor> }` + `pending: ["x"]` | `up()` that recomputes `x` from `previous` |
 | Reorder fields | a migration with nothing in it | nothing — but it still costs a version |
-| Add, insert or renumber an `enumArray` member | `defines: { x: enumArray({…}) }` | nothing — values are renumbered by name |
-| Remove or rename an `enumArray` member | the above + `remaps: { x: { Old: "" } }` + `pending: ["x"]` | each target in `remaps`, then clear `pending` — see [enums](#enums) |
+| Add, insert or renumber an enum member or flag | `defines: { x: … }` with the members written out | nothing — values and bits are renumbered by name |
+| Remove or rename an enum member or flag | the above + `remaps: { x: { Old: "" } }` + `pending: ["x"]` | each target in `remaps`, then clear `pending` — see [enums](#enums) |
 | Same layout, new *meaning* | **nothing at all** | see below |
 
 **The last row is the trap.** The schema hash covers each field's name, signature, section span and
@@ -97,27 +97,41 @@ loading, with stale values. There is no "empty migration" escape hatch in the CL
 
 A column of codes that stand for names — a mode, a kind, a status — is exactly this trap as a
 `numArray(Uint8Array)`: insert a member in the middle and every later code means something else.
-Make it an `enumArray(TheEnum)` instead, and the member names become part of the layout.
+Make it an `enumArray(TheEnum)` instead — or `enumColumn(TheEnum)` inside a bucket or index field, and
+`flagsArray` / `flagsColumn` when a row holds several at once — and the member names become part of
+the layout.
 
 ### Enums
 
-`enumArray(Mode)` takes a numeric `enum` or a `{ Name: 0, … } as const` object and stores the enum's
-own values; `readers.x[i] === Mode.Tram` is a number comparison. The signature lists the members
-(`enum:Bus=0,Tram=1`), sorted by value, so reordering the declaration of explicitly valued members
-is not a change, but anything that moves a value is.
+Four constructors, one mechanism. Each takes a numeric `enum` or a `{ Name: 0, … } as const` object:
 
-When the member list changes, the generated step `defines` the new list written out as an object
-literal — never `enumArray(Mode)`, because `Mode` keeps changing and the step must not. At migrate
-time old values are matched to new ones **by name**: carried as bytes if nothing moved, mapped in one
-pass otherwise. Nothing to write.
+| | One value per row | A bitmask per row |
+| --- | --- | --- |
+| A field of its own | `enumArray(Mode)` | `flagsArray(Access)` |
+| A column in `bucketArray` / `multiBucketArray` / `keyedIndex` / `pairIndex` | `enumColumn(Mode)` | `flagsColumn(Access)` |
 
-A member that is gone needs a decision, so the CLI writes `remaps: { x: { Tram: "" } }` and puts `x`
+They store the enum's own numbers: `readers.x[i] === Mode.Tram` and `(mask & Access.Ramp) !== 0` are
+plain number operations. The signature lists the members — `enum:Bus=0,Tram=1` for a field,
+`enum:Bus=0:Tram=1` inside a column tag, `flags:Step=0,Ramp=1` with bit numbers for flags — sorted by
+number, so reordering the declaration of explicitly valued members is not a change, but anything
+that moves a number is. Flags must be single bits; `None = 0` and combinations are aliases and stay
+out of the signature.
+
+When a member list changes and nothing else about the field does, the generated step `defines` the
+new lists written out as object literals — never `enumArray(Mode)`, because `Mode` keeps changing and
+the step must not. At migrate time old values are matched to new ones **by name**, and only the enum
+and flags sections are rewritten (flags bit by bit); everything else in the field is carried as
+bytes. Nothing to write. A field that changed in more than its member lists — a column added beside
+the enum — is an ordinary type change: `pending`, and `up()`.
+
+A member that is gone needs a decision, so the CLI writes `remaps: { x: { Tram: "" } }` — or
+`remaps: { x: { mode: { Tram: "" } } }`, one map per column, for a field with several — and puts `x`
 in `pending`. Replace each `""` with the member its rows become, or `null` when no snapshot should
-hold it (a row that does fails the migration). If a new member took the old one's value, the
-generated comment says so — that is usually a rename, and the answer is the new name. Then delete
-`x` from `pending`. A `""` left after that is refused at import. To compute the column yourself
-instead, add `x` to `rebuilds`, delete its `remaps` entry, and fill it in `up()` — writing to it
-without `rebuilds` is a `CarryConflictError`.
+hold it (a row that does fails the migration). A flag can also be `false`, which clears the bit. If a
+new member took the old one's number, the generated comment says so — that is usually a rename, and
+the answer is the new name. Then delete `x` from `pending`. A `""` left after that is refused at
+import. To compute the field yourself instead, add `x` to `rebuilds`, delete its `remaps` entry, and
+fill it in `up()` — writing to it without `rebuilds` is a `CarryConflictError`.
 
 ### Renames, and how to avoid the interactive prompt
 
@@ -194,6 +208,7 @@ What to call inside `up()`, and in any snapshot builder:
 | `trigramIndex()` | `.addEntry(rowIndex, name)` |
 | `codedArray(Ctor, { delta? })` | `.push(n)`, `.pushMany(arr)`, `.setFrom(arr)` |
 | `enumArray(Enum)` | `.push(Enum.X)`, `.pushMany(arr)`, `.setFrom(arr)` — a non-member is a `RangeError` |
+| `flagsArray(Enum)` | `.push(Enum.A \| Enum.B)`, `.pushMany(arr)`, `.setFrom(arr)` — a bit no flag names is a `RangeError` |
 | `chunkedArray(Ctor, { delta? })` | `.push(n)` … `.endChunk()`, or `.addChunk([…])` |
 
 Every bucket-shaped builder needs one bucket per entity, in entity order — `addBucket([])` for an
@@ -269,10 +284,11 @@ Migrations only run **forward**. A snapshot written by a newer build than the on
 | `MigrationPathError` | A gap in the chain, or a snapshot newer than this build. Migrations never run backwards. |
 | "does not land on the current schema" | The named field is in the schema but nothing creates it (add to `defines`), or survives but is not in the schema (add to `drops` or `renames`). |
 | `Migration placeholder for "x" was never filled in` | A `todo()` is still in `up()` — you cleared `pending` without writing the code. |
-| `RangeError` naming a field at a `push` | The value overflows that typed array. Widen the field — itself a schema change, and a migration — or clamp the value. For an `enumArray`, the value is not a member. |
-| `cannot renumber enum "x"` | A member is gone and `remaps.x` does not place it, names a key the old enum never had, or targets a non-member. Do what the listed line says. |
-| `row N holds M, which remaps.x sends to null` | A snapshot still holds a member you declared extinct. Map it to a member instead, or rebuild the snapshot. |
-| `has remaps.x, but "x" is not an enum whose members change` | Remove the entry — the field is carried, or in `rebuilds`. |
+| `RangeError` naming a field at a `push` | The value overflows that typed array. Widen the field — itself a schema change, and a migration — or clamp the value. For an enum, the value is not a member; for flags, it sets a bit no flag names. |
+| `cannot renumber enum "x"` / `cannot renumber flags "x.col"` | A member is gone and `remaps` does not place it, names a key the old list never had, or targets a non-member. Do what the listed line says. |
+| `row N holds M` / `row N has M, which remaps.x sends to null` | A snapshot still holds a member you declared extinct. Map it to a member (or, for a flag, `false`) instead, or rebuild the snapshot. |
+| `has remaps.x, but "x" has no enum or flags whose members change` | Remove the entry — the field is carried, or in `rebuilds`. |
+| `remaps.x.col, but "col" is not an enum or flags column` | Remove the entry, or fix the column name. |
 
 **When reading:**
 
@@ -334,7 +350,7 @@ finished.
 ## Working on bursztyn itself
 
 ```
-bun test                  # 184 tests across 16 files
+bun test                  # 217 tests across 18 files
 bun run typecheck         # tsc --noEmit
 bun run build             # tsc -p tsconfig.build.json → dist/
 ```
@@ -353,15 +369,16 @@ dynamic import, so the library entry never pulls them in.
 | `growable.ts` | `NumberBuffer` and `U32Buffer`, the append-only typed arrays every builder writes into. |
 | `hash.ts` | The 64-bit string hash behind every lookup, as two u32 halves in `hashState`. Its output is on disk. |
 | `builder.ts` | `SnapshotBuilder` — per-field builders, `carry()` for raw sections, `build()`/`buildShared()`. |
-| `fields/` | One file per field family — `flat.ts` (`numArray`, `stringRefArray`, `singleStringRef`, `rawBytes`), `hashLookup.ts`, `trigramIndex.ts`, `sortedU32Index.ts`, `bucketArray.ts` (plus `multiBucketArray`), `keyedIndex.ts`, `pairIndex.ts`, `coded.ts` (`codedArray`, `chunkedArray`), `enum.ts` (`enumArray`) — each holding its builder, reader and `Field`. `fields/index.ts` re-exports them. |
+| `fields/` | One file per field family — `flat.ts` (`numArray`, `stringRefArray`, `singleStringRef`, `rawBytes`), `hashLookup.ts`, `trigramIndex.ts`, `sortedU32Index.ts`, `bucketArray.ts` (plus `multiBucketArray`), `keyedIndex.ts`, `pairIndex.ts`, `coded.ts` (`codedArray`, `chunkedArray`), `enum.ts` (`enumArray`, `enumColumn`, and the checked buffer both families write through), `flags.ts` (`flagsArray`, `flagsColumn`) — each holding its builder, reader and `Field`. `fields/index.ts` re-exports them. |
 | `coder.ts` | The integer entropy coder behind `coded.ts`: zigzag (and delta), symbol plus extra bits, static rANS. |
 | `ranged.ts` | `RangedSnapshot`, `openRangedSnapshot` and `Schema.openRanged` — reading through a byte-range callback. |
-| `columns.ts` | Column specs (`u8()` … `stringRef()`) shared by the bucket and index families. |
+| `columns.ts` | Column specs (`u8()` … `stringRef()`) shared by the bucket and index families, and `ColumnStore` — whose `push` is generated per column layout with `new Function` (cached by layout, with the plain loop as the fallback where eval is forbidden). |
 | `strings.ts` | `StringInterner` (write), `StringReader` (read), `stringTable()`. |
 | `utf8.ts` | Byte-level helpers the string table dedupes and verifies with, without decoding anything. |
 | `registry.ts` | `fieldFromSignature` — signature string to field instance. How a snapshot is read without its schema. |
 | `schema.ts` | `defineSchema`, the three import-time refusals, `read` / `open` / `migrate`. |
 | `migrate.ts` | Chain resolution, per-step auto-carry, and the guardrails (`CarryConflictError`, the data-loss check). |
+| `renumber.ts` | Moving enum values and flag bits to new numbers by name: which fields qualify (`renumberable`), the per-section lookup (`planSection`), and the `remaps` checks shared with `bundle.ts`. |
 | `bundle.ts` | `defineMigrations` — what `amber/index.ts` calls — and the drift / unfinished errors. |
 | `generate.ts` | Pure planning: diff → `SchemaChange` → the text of every generated file. |
 | `journal.ts` | Journal and per-version snapshot shapes, and the paths they live at. |
@@ -390,6 +407,8 @@ The binary layout itself is versioned by `FORMAT_VERSION` in `format.ts`.
 
 1. Implement builder, reader and `Field` in a file under `fields/`, next to its closest relative, and
    re-export it from `fields/index.ts`. `signature()` must encode everything that affects the layout.
+   If it stores column specs, implement `namedSections()` (see `namedColumnSections` in
+   `columns.ts`), so a migration can renumber its enum and flags columns in place.
 2. Register the signature in `registry.ts` so snapshots can be read without a schema — migrations
    depend on this.
 3. Teach `renderField` in `generate.ts` to emit a constructor call for it, or generated migrations

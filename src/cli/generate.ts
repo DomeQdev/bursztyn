@@ -120,7 +120,7 @@ const generateOne = async (
     if (pending === 0) {
         write(
             result.change!.changed.length > 0
-                ? `  ${green("Nothing to fill in")} — enum values are renumbered by member name, everything else is carried.`
+                ? `  ${green("Nothing to fill in")} — enum values and flags are renumbered by member name, everything else is carried.`
                 : `  ${green("Nothing to fill in")} — every field is carried over untouched.`,
         );
         return 0;

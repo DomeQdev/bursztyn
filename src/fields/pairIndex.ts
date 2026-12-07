@@ -1,9 +1,10 @@
-import type { AnyTypedArray, BuilderContext, Field, FieldSection, ReaderContext } from "../types.ts";
+import type { AnyTypedArray, BuilderContext, Field, FieldSection, NamedSection, ReaderContext } from "../types.ts";
 import { fmix32, hashState } from "../hash.ts";
 import type { StringInterner, StringReader } from "../strings.ts";
 import {
     ColumnStore,
     columnsSignature,
+    namedColumnSections,
     readColumns,
     readColumnValue,
     type Columns,
@@ -108,11 +109,14 @@ export class PairIndexReader<C extends Columns> {
 
 class PairIndexField<C extends Columns> implements Field<PairIndexBuilder<C>, PairIndexReader<C>> {
     readonly sectionCount: number;
-    constructor(private columns: C) {
+    constructor(readonly columns: C) {
         this.sectionCount = 3 + Object.keys(columns).length;
     }
     signature() {
         return `pairIndex3:${columnsSignature(this.columns)}`;
+    }
+    namedSections(): NamedSection[] {
+        return namedColumnSections(this.columns, 3);
     }
     createBuilder(ctx: BuilderContext) {
         return new PairIndexBuilder(this.columns, ctx.strings, ctx.name);

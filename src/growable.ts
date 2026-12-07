@@ -162,6 +162,26 @@ export class NumberBuffer {
     }
 
     /**
+     * Append a value the caller has already checked — an enum member or a
+     * flag mask, which is in range by construction. Skips the range test
+     * `push` repeats. A separate method rather than a flag on the buffer, so
+     * `push` itself stays exactly what every plain column runs.
+     */
+    pushUnchecked(value: number) {
+        if (this.len === this.data.length) this.grow(this.len + 1);
+        (this.data as Uint8Array)[this.len++] = value;
+    }
+
+    /** `pushMany` for values the caller has already checked: one native copy. */
+    pushManyUnchecked(values: ArrayLike<number>) {
+        const count = values.length;
+        if (count === 0) return;
+        this.reserve(count);
+        (this.data as Uint8Array).set(values as ArrayLike<number> & Uint8Array, this.len);
+        this.len += count;
+    }
+
+    /**
      * Append exactly `count` values, padding a short source with zeroes — one
      * stride of a multi-column entry. `reserve` covers the whole stride, so the
      * per-value capacity test `push` would repeat is gone.

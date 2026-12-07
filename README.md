@@ -92,7 +92,7 @@ the offending value is thrown at the `push` that overflows, not later at `build(
 | `stringTable()` | `StringReader` | Required once. Interns every string in the snapshot. |
 | `singleStringRef()` | `string` | One string, resolved eagerly. |
 | `stringRefArray()` | `Uint32Array` | A column of string ids — `strings.get(ids[i])`. |
-| `numArray(Ctor)` | that typed array | A plain numeric column. |
+| `numArray(Ctor, { scale? })` | that typed array | A plain numeric column. |
 | `enumArray(Enum)` | `EnumCodes<Enum>` — a typed array | A column of a numeric `enum`'s values, renumbered by name in migrations. |
 | `flagsArray(Enum)` | `FlagCodes` — a typed array | A bitmask per row over an enum of single-bit flags, moved bit by bit by name. |
 | `rawBytes()` | `Uint8Array` | Opaque bytes (a serialized spatial index, a bitmap…). |
@@ -110,10 +110,16 @@ Column specs for the bucket/index families: `u8() u16() u32() i8() i16() i32() f
 `i32Pair()` (stride 2, e.g. a coordinate), `stringRef()`, `enumColumn(Enum)` and `flagsColumn(Enum)`
 (see [Enum and flags columns](#enum-and-flags-columns)), or `numColumn(Ctor, stride)` for anything else.
 
+A numeric field or column can declare the scale its integers were stored at: `{ scale: 1e6 }` for
+degrees kept as microdegrees. The scale goes into the signature, so a snapshot written at another
+scale is a schema mismatch instead of a silent misread, and a scale change is a migration. Values are
+stored and read exactly as pushed; the factor is on the spec as `.scale`.
+
 ```ts
+stopLat: numArray(Int32Array, { scale: 1e6 }),
 stopEntrances: multiBucketArray({
     name: stringRef(),
-    location: i32Pair(),      // [lon, lat]
+    location: i32Pair({ scale: 1e6 }), // [lon, lat]
 }),
 ```
 

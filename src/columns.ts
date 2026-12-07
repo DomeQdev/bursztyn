@@ -1,3 +1,4 @@
+import { BursztynError } from "./errors.ts";
 import { NumberBuffer, U32Buffer } from "./growable.ts";
 import type { AnyTypedArray, NamedSection, ReaderContext, TypedArrayConstructor } from "./types.ts";
 import type { StringInterner, StringReader } from "./strings.ts";
@@ -18,7 +19,33 @@ export interface NumColumnSpec<
     readonly named?: "enum" | "flags";
     /** The check an enum or flags column runs on every value. */
     readonly check?: ValueCheck;
+    /** What the stored values were multiplied by. Part of the tag, so changing it is a type change. */
+    readonly scale?: number;
 }
+
+export interface NumOptions {
+    readonly scale?: number;
+}
+
+/** `*1000000`, the scale's suffix on a tag or a `numArray` signature; "" without one. */
+export const formatScale = (what: string, scale: number | undefined): string => {
+    if (scale === undefined) return "";
+    if (!Number.isFinite(scale) || scale <= 0) {
+        throw new BursztynError(
+            `${what}: scale ${scale} is not a positive finite number. Pass the factor the stored values ` +
+                `were multiplied by, e.g. { scale: 1e6 } for degrees kept as integer microdegrees.`,
+        );
+    }
+    return `*${scale}`;
+};
+
+/** A tag or signature tail without its scale, and the scale; null when the scale does not parse. */
+export const splitScale = (text: string): [body: string, scale: number | undefined] | null => {
+    const star = text.indexOf("*");
+    if (star === -1) return [text, undefined];
+    const scale = Number(text.slice(star + 1));
+    return Number.isFinite(scale) && scale > 0 ? [text.slice(0, star), scale] : null;
+};
 
 /**
  * What an enum or flags column runs on every value on its way in. It sits next
@@ -52,22 +79,24 @@ export interface StringRefColumnSpec {
 export const numColumn = <C extends TypedArrayConstructor, S extends number>(
     ctor: C,
     stride: S,
+    { scale }: NumOptions = {},
 ): NumColumnSpec<S, C> => ({
     kind: "num",
     ctor,
     stride,
-    tag: `${ctor.name}:${stride}`,
+    tag: `${ctor.name}:${stride}${formatScale("numColumn", scale)}`,
+    ...(scale === undefined ? {} : { scale }),
 });
 
-export const u8 = () => numColumn(Uint8Array, 1 as const);
-export const u16 = () => numColumn(Uint16Array, 1 as const);
-export const u32 = () => numColumn(Uint32Array, 1 as const);
-export const i8 = () => numColumn(Int8Array, 1 as const);
-export const i16 = () => numColumn(Int16Array, 1 as const);
-export const i32 = () => numColumn(Int32Array, 1 as const);
-export const f32 = () => numColumn(Float32Array, 1 as const);
-export const f64 = () => numColumn(Float64Array, 1 as const);
-export const i32Pair = () => numColumn(Int32Array, 2 as const);
+export const u8 = (options?: NumOptions) => numColumn(Uint8Array, 1 as const, options);
+export const u16 = (options?: NumOptions) => numColumn(Uint16Array, 1 as const, options);
+export const u32 = (options?: NumOptions) => numColumn(Uint32Array, 1 as const, options);
+export const i8 = (options?: NumOptions) => numColumn(Int8Array, 1 as const, options);
+export const i16 = (options?: NumOptions) => numColumn(Int16Array, 1 as const, options);
+export const i32 = (options?: NumOptions) => numColumn(Int32Array, 1 as const, options);
+export const f32 = (options?: NumOptions) => numColumn(Float32Array, 1 as const, options);
+export const f64 = (options?: NumOptions) => numColumn(Float64Array, 1 as const, options);
+export const i32Pair = (options?: NumOptions) => numColumn(Int32Array, 2 as const, options);
 export const stringRef = (): StringRefColumnSpec => ({ kind: "stringRef", tag: "strRef" });
 
 export type ColumnWriteValue<S extends ColumnSpec> =

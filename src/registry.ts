@@ -1,4 +1,4 @@
-import { numColumn, stringRef, type ColumnSpec, type Columns } from "./columns.ts";
+import { numColumn, splitScale, stringRef, type ColumnSpec, type Columns } from "./columns.ts";
 import { RetiredSignatureError, UnknownSignatureError } from "./errors.ts";
 import {
     bucketArray,
@@ -57,13 +57,20 @@ const columnFromTag = (tag: string, signature: string): ColumnSpec => {
     if (tag.startsWith("enum:")) return readNamed(signature, () => enumColumnFromTag(tag));
     if (tag.startsWith("flags:")) return readNamed(signature, () => flagsColumnFromTag(tag));
 
-    const sep = tag.lastIndexOf(":");
+    const [body, scale] = scaledOrThrow(tag, signature);
+    const sep = body.lastIndexOf(":");
     if (sep === -1) throw new UnknownSignatureError(signature);
 
-    const stride = Number(tag.slice(sep + 1));
+    const stride = Number(body.slice(sep + 1));
     if (!Number.isInteger(stride) || stride < 1) throw new UnknownSignatureError(signature);
 
-    return numColumn(typedArrayByName(tag.slice(0, sep), signature), stride);
+    return numColumn(typedArrayByName(body.slice(0, sep), signature), stride, { scale });
+};
+
+const scaledOrThrow = (text: string, signature: string): [body: string, scale: number | undefined] => {
+    const split = splitScale(text);
+    if (!split) throw new UnknownSignatureError(signature);
+    return split;
 };
 
 const columnsFromTags = (spec: string, signature: string): Columns => {
@@ -104,8 +111,10 @@ export const fieldFromSignature = (signature: string): Field<any, any> => {
             return sortedU32Index();
         case "rawBytes":
             return rawBytes();
-        case "num":
-            return numArray(typedArrayByName(rest, signature));
+        case "num": {
+            const [name, scale] = scaledOrThrow(rest, signature);
+            return numArray(typedArrayByName(name, signature), { scale });
+        }
         case "coded": {
             const { ctor, options } = codedFromTag(rest, signature);
             return codedArray(ctor, options);

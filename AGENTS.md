@@ -101,6 +101,12 @@ Make it an `enumArray(TheEnum)` instead — or `enumColumn(TheEnum)` inside a bu
 `flagsArray` / `flagsColumn` when a row holds several at once — and the member names become part of
 the layout.
 
+The same goes for a number kept as a scaled integer, such as degrees as microdegrees: declare the
+factor, `numArray(Int32Array, { scale: 1e6 })` or `i32Pair({ scale: 1e6 })`, and it becomes part of
+the signature (`num:Int32Array*1000000`). Changing it is then a type change: `pending`, and an `up()`
+that rescales. Bursztyn neither multiplies nor divides: you write the scaled integers and read them
+back as they are, and the spec keeps the factor as `.scale`.
+
 ### Enums
 
 Four constructors, one mechanism. Each takes a numeric `enum` or a `{ Name: 0, … } as const` object:
@@ -350,7 +356,7 @@ finished.
 ## Working on bursztyn itself
 
 ```
-bun test                  # 217 tests across 18 files
+bun test                  # 220 tests across 18 files
 bun run typecheck         # tsc --noEmit
 bun run build             # tsc -p tsconfig.build.json → dist/
 ```

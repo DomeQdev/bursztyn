@@ -188,6 +188,7 @@ export {
     type ColumnView,
     type ColumnWriteValue,
     type NumColumnSpec,
+    type NumOptions,
     type StringRefColumnSpec,
 } from "./columns.ts";
 

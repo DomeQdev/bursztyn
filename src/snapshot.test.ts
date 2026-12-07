@@ -199,4 +199,34 @@ describe("schema validation", () => {
         expect(hash(reordered)).not.toBe(hash(base));
         expect(hash({ ...base })).toBe(hash(base));
     });
+
+    it("tells a snapshot written at another scale from the current one", () => {
+        const fieldsAt = (scale?: number) => ({
+            strings: stringTable(),
+            stopLat: numArray(Int32Array, { scale }),
+            shape: bucketArray(i32Pair({ scale })),
+        });
+        const written = defineSchema({ fields: fieldsAt(1e6) });
+        const builder = written.builder();
+        builder.builders.stopLat.push(52_200_000);
+        builder.builders.shape.addBucket([[21_000_000, 52_000_000]]);
+        const bytes = builder.build();
+
+        const readers = written.read(bytes);
+        expect(Array.from(readers.stopLat)).toEqual([52_200_000]);
+        expect(Array.from(readers.shape.slice(0))).toEqual([21_000_000, 52_000_000]);
+
+        expect(defineSchema({ fields: fieldsAt(1e5) }).matches(bytes)).toBe(false);
+        expect(defineSchema({ fields: fieldsAt() }).matches(bytes)).toBe(false);
+        expect(() => defineSchema({ fields: fieldsAt(1e5) }).read(bytes)).toThrow(
+            "stopLat: num:Int32Array*1000000 -> num:Int32Array*100000",
+        );
+    });
+
+    it("refuses a scale that is not a positive finite number", () => {
+        expect(() => numArray(Int32Array, { scale: 0 })).toThrow(/scale 0 is not a positive finite number/);
+        expect(() => i32Pair({ scale: -1e6 })).toThrow(/scale -1000000/);
+        expect(() => u32({ scale: Number.NaN })).toThrow(/scale NaN/);
+        expect(() => u32({ scale: Infinity })).toThrow(/scale Infinity/);
+    });
 });

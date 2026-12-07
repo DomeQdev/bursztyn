@@ -102,6 +102,13 @@ describe("renderField", () => {
             ["multiBucketArray:name=strRef,location=Int32Array:2", "multiBucketArray({ name: stringRef(), location: i32Pair() })"],
             ["pairIndex3:from=Uint32Array:1,to=Uint8Array:1", "pairIndex({ from: u32(), to: u8() })"],
             ["bucketArray:Uint32Array:3", "bucketArray(numColumn(Uint32Array, 3))"],
+            ["num:Int32Array*1000000", "numArray(Int32Array, { scale: 1000000 })"],
+            ["bucketArray:Int32Array:2*1000000", "bucketArray(i32Pair({ scale: 1000000 }))"],
+            ["bucketArray:Uint16Array:3*0.5", "bucketArray(numColumn(Uint16Array, 3, { scale: 0.5 }))"],
+            [
+                "multiBucketArray:name=strRef,location=Int32Array:2*1000000",
+                "multiBucketArray({ name: stringRef(), location: i32Pair({ scale: 1000000 }) })",
+            ],
             ["coded:Int32Array", "codedArray(Int32Array)"],
             ["coded:Uint16Array:delta", "codedArray(Uint16Array, { delta: true })"],
             ["chunked:Int32Array:delta", "chunkedArray(Int32Array, { delta: true })"],
@@ -126,11 +133,21 @@ describe("renderField", () => {
             ...baseFields,
             entrances: multiBucketArray({ name: stringRef(), location: i32Pair() }),
             search: trigramIndex(),
+            stopLon: numArray(Int32Array, { scale: 1e6 }),
+            shape: bucketArray(i32Pair({ scale: 1e6 })),
+            weights: bucketArray(u32({ scale: 1e-7 })),
         };
 
         for (const entry of defineSchema({ fields }).compiled.layout) {
             expect(fieldFromSignature(entry.signature).signature()).toBe(entry.signature);
         }
+    });
+
+    it("reads the scale back from a signature", () => {
+        expect((fieldFromSignature("num:Int32Array*1000000") as ReturnType<typeof numArray>).scale).toBe(1e6);
+        expect(fieldFromSignature("num:Int32Array") as ReturnType<typeof numArray>).toHaveProperty("scale", undefined);
+        expect(() => fieldFromSignature("num:Int32Array*0")).toThrow(/Unknown field signature/);
+        expect(() => fieldFromSignature("bucketArray:Int32Array:2*")).toThrow(/Unknown field signature/);
     });
 
     it("falls back to fieldFromSignature for anything unknown", () => {

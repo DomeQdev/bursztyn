@@ -12,6 +12,7 @@ import {
 } from "./journal.ts";
 import type { CompiledSchema } from "./layout.ts";
 import type { FieldDiff } from "./errors.ts";
+import { splitScale } from "./columns.ts";
 import { parseMembers } from "./fields/enum.ts";
 import { fieldFromSignature } from "./registry.ts";
 import { namedSectionsOf, renumberable } from "./renumber.ts";
@@ -21,17 +22,19 @@ const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 const objectKey = (name: string) => (IDENTIFIER.test(name) ? name : JSON.stringify(name));
 
 const COLUMN_ALIASES: Record<string, string> = {
-    "Uint8Array:1": "u8()",
-    "Uint16Array:1": "u16()",
-    "Uint32Array:1": "u32()",
-    "Int8Array:1": "i8()",
-    "Int16Array:1": "i16()",
-    "Int32Array:1": "i32()",
-    "Float32Array:1": "f32()",
-    "Float64Array:1": "f64()",
-    "Int32Array:2": "i32Pair()",
-    strRef: "stringRef()",
+    "Uint8Array:1": "u8",
+    "Uint16Array:1": "u16",
+    "Uint32Array:1": "u32",
+    "Int8Array:1": "i8",
+    "Int16Array:1": "i16",
+    "Int32Array:1": "i32",
+    "Float32Array:1": "f32",
+    "Float64Array:1": "f64",
+    "Int32Array:2": "i32Pair",
+    strRef: "stringRef",
 };
+
+const scaleOption = (scale: number | undefined): string => (scale === undefined ? "" : `{ scale: ${scale} }`);
 
 // The members as they are at this version, written out: the project's own enum
 // moves on, and a generated step must not move with it. Flags read as the
@@ -67,15 +70,17 @@ const renderColumn = (tag: string, imports: Set<string>): string => {
     const named = renderNamed(tag, ":", imports);
     if (named) return named;
 
-    const alias = COLUMN_ALIASES[tag];
+    const [body, scale] = splitScale(tag) ?? [tag, undefined];
+    const alias = COLUMN_ALIASES[body];
     if (alias) {
-        imports.add(alias.slice(0, alias.indexOf("(")));
-        return alias;
+        imports.add(alias);
+        return `${alias}(${scaleOption(scale)})`;
     }
 
-    const sep = tag.lastIndexOf(":");
+    const sep = body.lastIndexOf(":");
     imports.add("numColumn");
-    return `numColumn(${tag.slice(0, sep)}, ${tag.slice(sep + 1)})`;
+    const options = scale === undefined ? "" : `, ${scaleOption(scale)}`;
+    return `numColumn(${body.slice(0, sep)}, ${body.slice(sep + 1)}${options})`;
 };
 
 const renderColumns = (spec: string, imports: Set<string>): string => {
@@ -103,9 +108,11 @@ export const renderField = (signature: string, imports: Set<string>): string => 
         case "rawBytes":
             imports.add(kind);
             return `${kind}()`;
-        case "num":
+        case "num": {
+            const [ctor, scale] = splitScale(rest) ?? [rest, undefined];
             imports.add("numArray");
-            return `numArray(${rest})`;
+            return scale === undefined ? `numArray(${ctor})` : `numArray(${ctor}, ${scaleOption(scale)})`;
+        }
         case "coded":
         case "chunked": {
             const name = kind === "coded" ? "codedArray" : "chunkedArray";
@@ -153,7 +160,7 @@ const fieldOrNull = (signature: string): Field<any, any> | null => {
 };
 
 const readerType = (signature: string): string | undefined => {
-    if (signature.startsWith("num:")) return signature.slice(4);
+    if (signature.startsWith("num:")) return (splitScale(signature.slice(4)) ?? [signature.slice(4)])[0];
     if (signature.startsWith("coded:")) return signature.split(":")[1];
     if (/^(enum|flags):/.test(signature)) {
         const field = fieldOrNull(signature);

@@ -2,6 +2,7 @@
 // typed array it was written as. Everything else in this folder is built from
 // the same pieces plus a lookup structure.
 import type { AnyTypedArray, BuilderContext, Field, FieldSection, ReaderContext, TypedArrayConstructor } from "../types.ts";
+import { formatScale, type NumOptions } from "../columns.ts";
 import { NumberBuffer, U32Buffer } from "../growable.ts";
 import type { StringInterner } from "../strings.ts";
 
@@ -41,9 +42,15 @@ export class NumArrayBuilder {
 
 class NumArrayField<TA extends TypedArrayConstructor> implements Field<NumArrayBuilder, InstanceType<TA>> {
     sectionCount = 1;
-    constructor(public readonly ctor: TA) {}
+    private readonly tag: string;
+    constructor(
+        public readonly ctor: TA,
+        public readonly scale?: number,
+    ) {
+        this.tag = `num:${ctor.name}${formatScale("numArray", scale)}`;
+    }
     signature() {
-        return `num:${this.ctor.name}`;
+        return this.tag;
     }
     createBuilder(ctx: BuilderContext) {
         return new NumArrayBuilder(this.ctor, ctx.name ?? this.ctor.name);
@@ -56,7 +63,8 @@ class NumArrayField<TA extends TypedArrayConstructor> implements Field<NumArrayB
     }
 }
 
-export const numArray = <TA extends TypedArrayConstructor>(ctor: TA) => new NumArrayField(ctor);
+export const numArray = <TA extends TypedArrayConstructor>(ctor: TA, { scale }: NumOptions = {}) =>
+    new NumArrayField(ctor, scale);
 
 export class StringRefArrayBuilder {
     private readonly ids = new U32Buffer();

@@ -1,6 +1,6 @@
 {
     "name": "bursztyn-db",
-    "version": "2.1.1",
+    "version": "2.2.0",
     "description": "Zero-copy, single-buffer columnar snapshots for TypeScript — typed-array fields, schema hashing, and a built-in migration system. Data, frozen in amber.",
     "keywords": [
         "binary",
@@ -24,6 +24,10 @@
         ".": {
             "types": "./dist/index.d.ts",
             "import": "./dist/index.js"
+        },
+        "./realtime": {
+            "types": "./dist/realtime/index.d.ts",
+            "import": "./dist/realtime/index.js"
         }
     },
     "bin": {

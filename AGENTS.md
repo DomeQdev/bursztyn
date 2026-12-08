@@ -329,11 +329,30 @@ folder for a generic one (`src/routes/schema.ts` → `routes`); `{ "schema": "�
 overrides it. `--only <name>` narrows a run and is required by `--name` and `--rename`. Runtime
 refusals name the schema, so the command they suggest is always one you can paste.
 
+### C++ headers
+
+A project whose native code reads its snapshots or realtime stores lists them under `cpp` in
+`bursztyn.config.json`:
+
+```json
+{ "cpp": { "out": "./native/gen", "headers": ["./src/schema.ts", { "schema": "./src/live.ts", "name": "live" }] } }
+```
+
+`bursztyn cpp` writes `<out>/bursztyn.hpp` and one `<name>.hpp` per entry; `bursztyn generate` does
+the same after recording a schema change, and `bursztyn status` fails while a header on disk differs
+from what its schema renders. The headers are generated files: never edit one, and never copy a
+number out of a schema into C++ by hand. A value C++ needs that no field carries goes into the
+schema's `constants` (`defineSchema({ …, constants })`, `defineRealtimeSchema(…, { constants })`)
+and comes out in the header; a field's `scale` is there already as `k<Field>Scale`.
+
+A header refuses bytes of another schema hash or version, so after a schema change the native code
+has to be rebuilt against the new header before it can read a new snapshot.
+
 ### CI
 
-`bursztyn status` exits non-zero on drift, on unfinished placeholders, and on an empty folder — run
-it alongside the type check. It is also the fastest way to confirm that a schema change is actually
-finished.
+`bursztyn status` exits non-zero on drift, on unfinished placeholders, on an empty folder, and on a
+C++ header that is out of date — run it alongside the type check. It is also the fastest way to
+confirm that a schema change is actually finished.
 
 ### Never do this
 
@@ -356,7 +375,7 @@ finished.
 ## Working on bursztyn itself
 
 ```
-bun test                  # 220 tests across 18 files
+bun test                  # 292 tests across 20 files
 bun run typecheck         # tsc --noEmit
 bun run build             # tsc -p tsconfig.build.json → dist/
 ```
@@ -390,7 +409,9 @@ dynamic import, so the library entry never pulls them in.
 | `journal.ts` | Journal and per-version snapshot shapes, and the paths they live at. |
 | `config.ts` | `bursztyn.config.json` → targets, including name derivation and collision checks. |
 | `cli.ts` | The bin entry: usage text and command dispatch. |
-| `cli/` | `terminal.ts` (argv, colours, output), `load.ts` (config, schema module, the Bun re-exec, journal), and one file per command: `generate.ts`, `status.ts`, `inspect.ts`. |
+| `cli/` | `terminal.ts` (argv, colours, output), `load.ts` (config, schema module, the Bun re-exec, journal), and one file per command: `generate.ts`, `status.ts`, `inspect.ts`, `cpp.ts`. |
+| `cpp/` | The C++ side of a snapshot: `runtime.ts` is the text of `bursztyn.hpp` (the format's numbers are injected from `format.ts` and `realtime/store.ts`, never retyped), `snapshot.ts` renders a schema's header from its signatures, `names.ts` holds identifiers and `constants`. `cpp.test.ts` compiles both kinds of header and compares what C++ reads with the JS readers; it needs a C++20 compiler (`CXX`, `g++`, `clang++`, or `g++` under WSL on Windows) and is skipped without one. |
+| `realtime/` | `bursztyn-db/realtime`, a separate entry point: `store.ts` (the buffer's header, double buffering, `SpatialGrid`), `schema.ts` (columns, the row layout and its hash, the generated getters and writer, `RealtimeRecordStore`), `cpp.ts` (its header). It shares the hash function, `constants` and the C++ runtime with the core and nothing else. |
 | `io.ts` | File helpers, including the unzeroed-buffer read, the header-only read, and the field-by-field write of a builder. |
 
 ### Compatibility contract
@@ -408,6 +429,14 @@ Two things are load-bearing for every snapshot ever written:
    Changing the formula invalidates every recorded hash in every `meta/` folder in the world.
 
 The binary layout itself is versioned by `FORMAT_VERSION` in `format.ts`.
+
+A realtime store's buffer is never stored, so its layout is free to change between releases — but
+its tags (`tagOf` in `realtime/schema.ts`) decide the layout hash that a store and a generated
+header check, so a change in what a column's bytes mean has to change its tag.
+
+The generated C++ must read what the JS readers read. A new field type, or a change to how one is
+laid out, comes with its case in `cpp/snapshot.ts` (or an explicit fall through to the raw
+sections) and in `cpp.test.ts`.
 
 ### Adding a field type
 

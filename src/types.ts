@@ -86,4 +86,12 @@ export type Readers<S extends SchemaShape> = {
 
 export type SnapshotSource = Uint8Array | ArrayBuffer | SharedArrayBuffer;
 
+/**
+ * A value a schema hands to the code generated from it in another language,
+ * next to the layout: a number, a flag, a string, or an enum as an object of
+ * numbers. It is the one place such a value is written down.
+ */
+export type ConstantValue = number | boolean | string | Readonly<Record<string, string | number>>;
+export type Constants = Readonly<Record<string, ConstantValue>>;
+
 export type NoInference<T> = [T][T extends any ? 0 : never];

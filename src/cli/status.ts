@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { diffManifest } from "../format.ts";
 import { snapshotManifest } from "../journal.ts";
+import { reportStaleHeaders, staleHeaders } from "./cpp.ts";
 import { fixCommand, lastSnapshot, load, loadTargets, readJournal, type Loaded } from "./load.ts";
 import { bold, dim, green, heading, red, setIndent, write, yellow } from "./terminal.ts";
 
@@ -68,7 +69,13 @@ export const runStatus = async () => {
 
     setIndent("");
 
-    if (failing > 0) process.exitCode = 1;
+    const stale = await staleHeaders();
+    if (stale.length > 0) {
+        write("");
+        reportStaleHeaders(stale);
+    }
+
+    if (failing > 0 || stale.length > 0) process.exitCode = 1;
     if (!many) return;
 
     write("");

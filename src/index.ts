@@ -18,8 +18,11 @@ export {
     DEFAULT_IMPORT_FROM,
     DEFAULT_OUT,
     deriveName,
+    resolveHeaders,
     resolveTargets,
     type ConfigFile,
+    type HeaderInput,
+    type HeaderTarget,
     type Overrides,
     type Target,
     type TargetInput,
@@ -194,6 +197,9 @@ export {
 
 export { fieldFromSignature } from "./registry.ts";
 
+export { renderRuntimeHeader, RUNTIME_HEADER_NAME } from "./cpp/runtime.ts";
+export { renderSnapshotHeader, type CppHeaderOptions } from "./cpp/snapshot.ts";
+
 export { fmix32, hashChars, hashPair, hashState, hashString } from "./hash.ts";
 
 export type {
@@ -201,6 +207,8 @@ export type {
     BuilderContext,
     Builders,
     BuilderOf,
+    Constants,
+    ConstantValue,
     Field,
     FieldSection,
     NamedSection,

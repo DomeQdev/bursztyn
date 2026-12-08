@@ -313,6 +313,125 @@ const readers = createReaders(schema.compiled, shared);
 Readers hold views, never copies, so N workers reading a 1 GB snapshot cost 1 GB total. The snapshot
 is immutable by construction: builders exist only before `build()`.
 
+## Reading from C++
+
+A snapshot is plain typed sections, so native code can read the same bytes in place. The CLI writes
+a header per schema that says what those bytes are:
+
+```json
+{ "schema": "./src/schema.ts", "cpp": { "out": "./native/gen", "headers": ["./src/schema.ts"] } }
+```
+
+```
+bursztyn cpp            # writes native/gen/bursztyn.hpp and one <name>.hpp per entry
+bursztyn cpp --check    # exits non-zero when a header no longer matches its schema
+```
+
+```cpp
+#include "stops.hpp"
+
+stops::Snapshot db;
+if (db.open(bytes, size) != bursztyn::Status::Ok) return;   // another schema, version or format: refused
+
+for (uint32_t i = 0; i < db.stopLat.size(); i++) {
+    double lat = db.stopLat[i] / stops::kStopLatScale;      // the scale declared in the schema
+    std::string_view name = db.strings.get(db.stopName[i]);
+    for (uint32_t route : db.stopRoutes[i]) { … }            // a bucket, as a span
+}
+if (auto row = db.findStopLookup("A1")) { … }                // verified through verifyVia, as in JS
+```
+
+Every member is a `std::span` over the bytes (C++20), typed from the field's signature: `numArray`
+is a column of its type, an enum column is an `enum class` with the members' names, a flags column
+its mask type next to one constant per flag, `bucketArray` a `Buckets<T>`, `multiBucketArray` and
+`pairIndex` a struct with a span per column. `open` checks the schema hash and version the header
+was generated from and every section's bounds, so a header left behind by a schema change refuses
+the snapshot instead of misreading it. `bursztyn status` reports such a header, and
+`bursztyn generate` rewrites the headers along with the migration.
+
+Numbers that C++ needs and the layout does not hold go in `constants`, the one place they are
+written down:
+
+```ts
+defineSchema({ fields, migrations, constants: { timePrecision: 1000, NO_PLATFORM: 0xffffffff, Mode } });
+```
+
+They come out as `inline constexpr` values (`int32_t`, `int64_t` past its range, `double`, `bool`,
+`std::string_view`), an object of numbers as an `enum class`. A `scale` is declared without being
+asked: `kStopLatScale`, `kStopsLocationScale` for a column. Constants are not part of the hash.
+
+A header entry is a module path, or `{ "schema": "…", "name": "stops", "export": "Schema" }`; the
+name is the file and the namespace. It needs no migrations folder, so a schema rebuilt on every
+start is described the same way. There is no C++ reader for `codedArray`, `chunkedArray` and
+`trigramIndex`: those members are the field's raw sections.
+
+## Realtime stores
+
+`bursztyn-db/realtime` is the other half: data that changes every few seconds, written whole by one
+thread and read in place by the rest. A store is rows of fixed size in a `SharedArrayBuffer`.
+
+```ts
+import { defineRealtimeSchema, installRecordAccessors, RealtimeRecordStore, struct, subList,
+         bitset, i16, mapIndex, u16, u32, type RecordGetters } from "bursztyn-db/realtime";
+
+const schema = defineRealtimeSchema(
+    struct({
+        trip: u32(),
+        canceledStops: bitset(256),
+        stops: subList({ sequence: u16(), delay: i16({ clamp: true, scale: 1000 }) }),
+    }),
+    { indexes: { trip: mapIndex((store, i) => store.getTrip(i)) } },
+);
+
+interface Updates extends RecordGetters<typeof schema> {}
+class Updates extends RealtimeRecordStore<typeof schema> {
+    find(trip: number) { return this.index<number>("trip").get(trip); }
+}
+installRecordAccessors(Updates, schema);
+
+const store = new Updates(schema.allocate(0, 0), schema);   // one capacity per section
+const w = store.beginUpdate(updates.length, stopCount);
+for (const update of updates) {
+    w.trip(update.trip);
+    for (const stop of update.stops) { w.stops.push(); w.stops.sequence(stop.seq); w.stops.delay(stop.delayMs); }
+    w.commit();
+}
+worker.postMessage(store.endUpdate());                      // the buffer readers move to
+```
+
+| Column | Stored as | Reads back as |
+| --- | --- | --- |
+| `u8()` … `i32()` | the integer; `{ scale }` divides on write, `{ sentinel }` is the stored "none", `{ clamp }` saturates | number, or `undefined` at the sentinel |
+| `epochSec()` | seconds in a u32 | epoch milliseconds |
+| `coordPair({ scale })` | two i32 | `[x, y]` |
+| `str(n)` | n bytes of UTF-8, cut on a character | string |
+| `bitset(bits)` | whole 32-bit words | `get(row, bit)` |
+| `text()` | pointer and length into the store's text section | string |
+| `subList({ … })` | pointer and count into a section of its own | `getXPtr(row)`, `getXLength(row)`, then each column by `ptr + k` |
+
+An update never touches what readers hold: the writer fills the other of two buffers and publishes
+it by storing the count and the next version, so the buffer handed out last stays intact until the
+update after next. A store grows by allocating a larger buffer, which is why `endUpdate()` returns
+the one to pass on. A reader that keeps a buffer through two updates may see a row mid-rewrite;
+`getXLength` and `text` never read past their section whatever such a row says. Indexes (`mapIndex`,
+`spatialIndex`) are built per reader on first use and again when the version moves.
+
+The layout is data, as a snapshot's is: `schema.signature` lists every section's record size and
+every column's offset and tag, and `schema.hash` of it sits in each buffer's header, so a store
+refuses a buffer allocated for another layout. The same `cpp` config entry gives native code a
+`Store` with one accessor per column, reading values as stored with their scale and sentinel
+declared beside them:
+
+```cpp
+updates::Store store;
+if (store.open(bytes, size) != bursztyn::Status::Ok) return;
+for (uint32_t row = 0; row < store.count(); row++) {
+    for (uint32_t k = 0, at = store.stopsPtr(row); k < store.stopsLength(row); k++) {
+        double delayMs = store.delay(at + k) * updates::kDelayScale;
+    }
+}
+```
+
 ## Migrations
 
 A schema hash covers every field's name, type, section span and position. Change anything and old
@@ -703,12 +822,13 @@ Nothing changes in a schema, a migrations folder or the CLI.
 
 ```
 bursztyn generate [--only x] [--name x] [--rename old=new] [--schema p] [--export x] [--out d]
-bursztyn status [--only x]                       // exits non-zero on drift or placeholders
+bursztyn status [--only x]                       // exits non-zero on drift, placeholders or a stale header
+bursztyn cpp [--check]                           // the C++ headers the config asks for
 bursztyn inspect <file.brsz> [--json] [--sort=bytes|name|order] [--top=N]
 ```
 
 ```ts
-defineSchema({ fields, version?, migrations? })  // → Schema
+defineSchema({ fields, version?, migrations?, constants? })  // → Schema
 schema.builder()                                 // → SnapshotBuilder
 schema.read(source)                              // → typed readers, throws on mismatch
 schema.open(source, { migrate })                 // → { readers, bytes, report }
@@ -737,6 +857,18 @@ sortedU32Index.find(key)
 enumArray(Enum).nameOf(value)                    // → member name, for logs
 flagsArray(Enum).namesOf(mask)                   // → flag names, for logs; also enumColumn / flagsColumn
 trigramIndex.search(query, { limit, dynamicCutoffRatio })  // → [{ idx, score }]
+
+renderSnapshotHeader(schema, { namespace }) / renderRuntimeHeader()   // what `bursztyn cpp` writes
+```
+
+```ts
+// bursztyn-db/realtime
+defineRealtimeSchema(struct({ … }), { indexes?, constants? })   // → RealtimeSchema
+schema.allocate(...capacities)                   // → SharedArrayBuffer, one capacity per section
+schema.signature / schema.hash / schema.sections / schema.offsets / schema.sectionOf
+store.beginUpdate(...counts) / store.endUpdate() / store.abortUpdate()
+store.count / store.version / store.buffer
+renderRealtimeHeader(schema, { namespace })
 ```
 
 ## License

@@ -28,7 +28,7 @@ import { args, bold, dim, fail, flag, flags, warn } from "./terminal.ts";
 
 const REEXEC_FLAG = "BURSZTYN_REEXEC";
 
-const loadConfigFile = async (): Promise<ConfigFile> => {
+export const loadConfigFile = async (): Promise<ConfigFile> => {
     const path = resolve(flag("config") ?? "bursztyn.config.json");
 
     try {
@@ -177,24 +177,24 @@ const rerunUnderBun = (path: string, cause: unknown): never => {
     );
 };
 
-const schemaExports = async (path: string): Promise<[name: string, schema: Schema<any>][]> => {
+/** What a module exports, handing the run to Bun when Node cannot load it. */
+export const moduleExports = async (path: string): Promise<Record<string, unknown>> => {
     const absolute = isAbsolute(path) ? path : resolve(path);
     const nodeCannotLoadIt = absolute.endsWith(".ts") && !("Bun" in globalThis) && !("Deno" in globalThis);
-    let module: Record<string, unknown>;
-
     try {
-        module = (await import(pathToFileURL(absolute).href)) as Record<string, unknown>;
+        return (await import(pathToFileURL(absolute).href)) as Record<string, unknown>;
     } catch (error) {
         // Recent Node strips types on its own, so this is attempted first and
         // only handed over when it actually fails.
         if (nodeCannotLoadIt) return rerunUnderBun(path, error);
         return fail(`Could not import ${path}\n\n  ${String(error)}`);
     }
+};
 
-    return Object.entries(module).filter(
+const schemaExports = async (path: string): Promise<[name: string, schema: Schema<any>][]> =>
+    Object.entries(await moduleExports(path)).filter(
         (entry): entry is [string, Schema<any>] => entry[1] instanceof Schema,
     );
-};
 
 /**
  * One target, one schema. A module holding several is not guessed at — picking

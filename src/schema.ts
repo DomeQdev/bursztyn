@@ -30,12 +30,17 @@ import {
 } from "./migrate.ts";
 import { openRangedWithSchema, type RangedOptions, type RangedSnapshot, type RangeRead } from "./ranged.ts";
 import { STRING_TABLE_SIGNATURE } from "./strings.ts";
-import type { NoInference, Readers, SchemaShape, SnapshotSource } from "./types.ts";
+import type { Constants, NoInference, Readers, SchemaShape, SnapshotSource } from "./types.ts";
 
 export interface SchemaDefinition<S extends SchemaShape> {
     fields: S;
     version?: number;
     migrations?: Migration<NoInference<S>>[] | MigrationBundle<NoInference<S>>;
+    /**
+     * Values the generated C++ header declares beside the layout — a precision,
+     * a sentinel — so they are written down once, here. Not part of the hash.
+     */
+    constants?: Constants;
 }
 
 export interface OpenOptions extends MigrateOptions {
@@ -53,9 +58,11 @@ export class Schema<S extends SchemaShape> implements MigrationTarget<S> {
     public readonly version: number;
     public readonly migrations: readonly Migration<S>[];
     public readonly compiled: CompiledSchema<S>;
+    public readonly constants: Constants;
 
     constructor(definition: SchemaDefinition<S>) {
         this.fields = definition.fields;
+        this.constants = definition.constants ?? {};
         this.compiled = compileSchema(definition.fields);
 
         const declared = definition.migrations;

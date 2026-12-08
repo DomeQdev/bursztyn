@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { diffManifest } from "../format.ts";
 import { fieldsNeedingData, planGeneration, renameCandidates, type SchemaChange } from "../generate.ts";
 import { snapshotManifest } from "../journal.ts";
+import { writeHeaders } from "./cpp.ts";
 import { fixCommand, lastSnapshot, load, loadTargets, readJournal, type Loaded } from "./load.ts";
 import {
     bold,
@@ -181,6 +182,10 @@ export const runGenerate = async () => {
     }
 
     setIndent("");
+
+    // The headers describe the schema that was just recorded. Left for a
+    // second command, they would be stale after every schema change.
+    await writeHeaders();
 
     if (unfinishedSchemas === 0) return;
 

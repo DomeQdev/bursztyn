@@ -30,6 +30,25 @@ export interface ConfigFile {
     importFrom?: string;
     /** One entry per schema. A bare string is `{ schema: "…" }`. */
     schemas?: (string | TargetInput)[];
+    /** C++ headers to generate: where they go, and the modules whose schemas they describe. */
+    cpp?: { out?: string; headers?: (string | HeaderInput)[] };
+}
+
+export interface HeaderInput {
+    /** Module that exports the schema — a snapshot's or a realtime store's. */
+    schema: string;
+    /** The header's file name (`<name>.hpp`) and its namespace. */
+    name?: string;
+    /** Which export to take, when the module holds more than one schema. */
+    export?: string;
+}
+
+export interface HeaderTarget {
+    name: string;
+    schema: string;
+    export?: string;
+    /** The file the header is written to. */
+    path: string;
 }
 
 export interface Overrides {
@@ -226,4 +245,55 @@ export const resolveTargets = (file: ConfigFile, overrides: Overrides = {}): Tar
     }
 
     return targets.filter((target) => only.includes(target.name));
+};
+
+/**
+ * The C++ headers a config asks for, or null when it asks for none. A header
+ * is not tied to a migrations folder: a schema rebuilt on every start, or a
+ * realtime one, has no journal and is read from C++ all the same.
+ */
+export const resolveHeaders = (file: ConfigFile): { out: string; headers: HeaderTarget[] } | null => {
+    if (file.cpp === undefined) return null;
+
+    const out = file.cpp.out;
+    const entries = file.cpp.headers;
+    if (typeof out !== "string" || out.length === 0 || !Array.isArray(entries) || entries.length === 0) {
+        throw new ConfigError(
+            `"cpp" needs the folder to write to and the schema modules to describe:
+
+` +
+                `    { "cpp": { "out": "./native/gen", "headers": ["./src/schema.ts"] } }`,
+        );
+    }
+
+    const headers = entries.map((entry, index): HeaderTarget => {
+        const input: HeaderInput = typeof entry === "string" ? { schema: entry } : entry;
+        if (typeof input?.schema !== "string" || input.schema.length === 0) {
+            throw new ConfigError(
+                `cpp.headers[${index}] has no "schema" path.
+
+` +
+                    `  Each entry is a module path, or { "schema": "./src/stops.ts", "name": "stops" }.`,
+            );
+        }
+
+        const name = input.name ?? input.export ?? deriveName(input.schema);
+        return { name, schema: input.schema, export: input.export, path: `${trimTrailingSlash(out)}/${name}.hpp` };
+    });
+
+    const byName = new Map<string, HeaderTarget>();
+    for (const header of headers) {
+        const same = byName.get(header.name);
+        if (same) {
+            throw new ConfigError(
+                `Two C++ headers are both called "${header.name}" (${same.schema} and ${header.schema}).
+
+` +
+                    `  Give one of them a "name" in bursztyn.config.json — it is the file and the namespace.`,
+            );
+        }
+        byName.set(header.name, header);
+    }
+
+    return { out: trimTrailingSlash(out), headers };
 };

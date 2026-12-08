@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { DEFAULT_OUT } from "./config.ts";
+import { runCpp } from "./cli/cpp.ts";
 import { runGenerate } from "./cli/generate.ts";
 import { runInspect } from "./cli/inspect.ts";
 import { runStatus } from "./cli/status.ts";
@@ -9,6 +10,7 @@ const USAGE = `${bold("bursztyn")} — schema snapshots with generated migration
 
   bursztyn generate [--only <name>] [--name <name>] [--rename <old>=<new>]
   bursztyn status [--only <name>]
+  bursztyn cpp [--check]
   bursztyn inspect <file.brsz> [--json] [--sort=bytes|name|order] [--top=N]
 
 Options:
@@ -26,6 +28,9 @@ switch (command) {
     case "status":
     case "check":
         await runStatus();
+        break;
+    case "cpp":
+        await runCpp();
         break;
     case "inspect":
         await runInspect();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ConfigError, deriveName, resolveTargets, type ConfigFile } from "./index.ts";
+import { ConfigError, deriveName, resolveHeaders, resolveTargets, type ConfigFile } from "./index.ts";
 
 const names = (file: ConfigFile, overrides = {}) =>
     resolveTargets(file, overrides).map((target) => `${target.name} → ${target.out}`);
@@ -168,5 +168,41 @@ describe("resolveTargets", () => {
         expect(names({ schemas: ["./src/stops.ts"] }, { out: "./generated" })).toEqual([
             "stops → ./generated/stops",
         ]);
+    });
+});
+
+describe("resolveHeaders", () => {
+    it("asks for nothing without a cpp section", () => {
+        expect(resolveHeaders({ schema: "./src/schema.ts" })).toBeNull();
+    });
+
+    it("names a header after its module, its export or its own name", () => {
+        const plan = resolveHeaders({
+            cpp: {
+                out: "./native/gen/",
+                headers: [
+                    "./src/stops/schema.ts",
+                    { schema: "./src/live.ts", export: "TripUpdates" },
+                    { schema: "./src/live.ts", export: "Alerts", name: "alerts" },
+                ],
+            },
+        });
+
+        expect(plan!.headers.map((header) => header.path)).toEqual([
+            "./native/gen/stops.hpp",
+            "./native/gen/TripUpdates.hpp",
+            "./native/gen/alerts.hpp",
+        ]);
+    });
+
+    it("refuses two headers that would be one file", () => {
+        expect(() =>
+            resolveHeaders({ cpp: { out: "./gen", headers: ["./src/a/schema.ts", { schema: "./src/b.ts", name: "a" }] } }),
+        ).toThrow(/both called "a"/);
+    });
+
+    it("refuses a section without a folder or without headers", () => {
+        expect(() => resolveHeaders({ cpp: { headers: ["./src/schema.ts"] } })).toThrow(ConfigError);
+        expect(() => resolveHeaders({ cpp: { out: "./gen", headers: [] } })).toThrow(ConfigError);
     });
 });
